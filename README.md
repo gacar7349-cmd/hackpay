@@ -24,6 +24,14 @@ The shop server calls HackPay over the simulated network with `Http.fetch`.
 That connection is visible in the in-game proxy and Wireshark like a real
 merchant-to-provider request.
 
+Phase 2 also registers a logical provider topology: `gateway`, `auth`,
+`payments`, `risk`, `settlement`, `ledger`, `queue`, `logs`, `backup` and
+`monitor`. Payment operations call the relevant internal services through the
+bounded `ServiceMesh`, which adds service identity, security zones,
+correlation IDs, capacity limits, timeouts and one retry for transient 5xx
+responses. The internal calls use the SDK's server-origin `Http.fetch`; they
+are simulated in the game and do not connect to an external server.
+
 ## Local development
 
 ```bash
@@ -103,6 +111,8 @@ GET /v1/monitor/status
 GET /v1/monitor/events
 GET /v1/monitor/alerts
 GET /v1/monitor/scenarios
+GET /v1/monitor/topology
+GET /v1/monitor/exchanges
 ```
 
 Use the local admin header:
@@ -119,6 +129,11 @@ Every new payment receives a variable attack opportunity. It can involve
 replay, amount tampering, a forged webhook, HTTP interception, credential
 exposure or database tampering. The selected scenario and its variation are
 different per payment and never bypass the transaction state machine.
+
+The topology and exchange endpoints are admin-only diagnostics. They show the
+logical service state and the calls made by the mod, including correlation IDs,
+attempts and response status. They do not expose API keys, buyer data or
+ledger payloads.
 
 ## Planned special gameplay features
 
@@ -204,3 +219,11 @@ x-api-key: hp_test_...
 `src/online/online-backend.ts` defines the adapter the creator can connect to an authoritative multiplayer ledger. The public API and transaction state machine do not need to change when the backend changes.
 
 The online implementation must provide authenticated player IDs, atomic transfers, idempotency, persistence, replay protection, server-side authorization and replication. The current offline account IDs are only test fixtures.
+
+More network details and manual game checks are documented in
+[`docs/network.md`](docs/network.md),
+[`docs/network-topology.md`](docs/network-topology.md),
+[`docs/service-communication.md`](docs/service-communication.md),
+[`docs/security-zones.md`](docs/security-zones.md),
+[`docs/ingame-testing.md`](docs/ingame-testing.md) and
+[`docs/multiplayer-integration.md`](docs/multiplayer-integration.md).

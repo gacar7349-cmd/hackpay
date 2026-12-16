@@ -9,6 +9,10 @@ import { OfflineBackend } from "../dist-test/offline-backend.js";
 import { PaymentService } from "../dist-test/payment-service.js";
 import { SecurityMonitor } from "../dist-test/security-monitor.js";
 import { ScenarioEngine } from "../dist-test/scenario-engine.js";
+import {
+  ServiceMesh,
+  ServiceUnavailableError,
+} from "../dist-test/service-mesh.js";
 
 function setup() {
   const backend = new OfflineBackend();
@@ -400,4 +404,228 @@ test("scenario engine varies the attack opportunity per payment", () => {
   const detected = engine.markDetected("pay_a", "request_integrity_mismatch");
   assert.equal(detected.status, "detected");
   assert.equal(engine.contain("pay_a").stage, "contained");
+});
+
+function registerMeshService(mesh, serviceId, allowedCallers = []) {
+  mesh.register({
+    serviceId,
+    hostname: `${serviceId}.test`,
+    ip: `10.99.0.${serviceId === "gateway" ? 1 : 2}`,
+    zone: "APPLICATION",
+    public: serviceId === "gateway",
+    version: "0.0.1",
+    capacity: 2,
+    queueLimit: 1,
+    timeoutMs: 20,
+    retryLimit: 1,
+    dependencies: [],
+    allowedCallers,
+  });
+}
+
+test("service mesh correlates native-style calls and enforces service identity", async () => {
+  const calls = [];
+  const mesh = new ServiceMesh(
+    {
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return { status: 200, body: JSON.stringify({ approved: true }) };
+      },
+    },
+    () => Date.now(),
+    new Map([["auth", "auth-token"]]),
+  );
+  registerMeshService(mesh, "gateway");
+  registerMeshService(mesh, "auth", ["gateway"]);
+
+  const response = await mesh.request({
+    source: "gateway",
+    target: "auth",
+    path: "/internal/check",
+    payload: { operation: "payment.create" },
+    correlationId: "corr_test_1",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(
+    calls[0].init.headers["x-hackpay-correlation-id"],
+    "corr_test_1",
+  );
+  assert.equal(calls[0].init.headers["x-hackpay-service-token"], "auth-token");
+  assert.equal(mesh.getExchanges()[0].target, "auth");
+  await assert.rejects(
+    () =>
+      mesh.request({ source: "auth", target: "auth", path: "/internal/check" }),
+    ServiceUnavailableError,
+  );
+
+  const deniedMesh = new ServiceMesh({
+    fetch: async () => ({ status: 403, body: "denied" }),
+  });
+  registerMeshService(deniedMesh, "gateway");
+  registerMeshService(deniedMesh, "auth", ["gateway"]);
+  await assert.rejects(
+    () =>
+      deniedMesh.request({
+        source: "gateway",
+        target: "auth",
+        path: "/internal/check",
+      }),
+    /returned 403/,
+  );
+});
+
+test("service mesh retries server errors and reports timeouts", async () => {
+  let attempts = 0;
+  const retryMesh = new ServiceMesh({
+    fetch: async () => {
+      attempts += 1;
+      return attempts === 1
+        ? { status: 503, body: "busy" }
+        : { status: 200, body: "ok" };
+    },
+  });
+  registerMeshService(retryMesh, "gateway");
+  registerMeshService(retryMesh, "risk", ["gateway"]);
+  await retryMesh.request({
+    source: "gateway",
+    target: "risk",
+    path: "/internal/risk",
+  });
+  assert.equal(attempts, 2);
+
+  const timeoutMesh = new ServiceMesh({
+    fetch: async () => new Promise(() => {}),
+  });
+  timeoutMesh.register({
+    serviceId: "gateway",
+    hostname: "gateway.test",
+    ip: "10.99.1.1",
+    zone: "APPLICATION",
+    public: true,
+    version: "0.0.1",
+    capacity: 1,
+    queueLimit: 0,
+    timeoutMs: 5,
+    retryLimit: 0,
+    dependencies: [],
+    allowedCallers: [],
+  });
+  timeoutMesh.register({
+    serviceId: "risk",
+    hostname: "risk.test",
+    ip: "10.99.1.2",
+    zone: "APPLICATION",
+    public: false,
+    version: "0.0.1",
+    capacity: 1,
+    queueLimit: 0,
+    timeoutMs: 5,
+    retryLimit: 0,
+    dependencies: [],
+    allowedCallers: ["gateway"],
+  });
+  await assert.rejects(
+    () =>
+      timeoutMesh.request({
+        source: "gateway",
+        target: "risk",
+        path: "/internal/risk",
+      }),
+    /timed out/,
+  );
+});
+
+test("service mesh enforces bounded capacity and maintenance states", async () => {
+  let release;
+  const blocker = new Promise((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  const mesh = new ServiceMesh({
+    fetch: async () => {
+      calls += 1;
+      await blocker;
+      return { status: 200, body: "ok" };
+    },
+  });
+  registerMeshService(mesh, "gateway");
+  mesh.register({
+    serviceId: "risk",
+    hostname: "risk.test",
+    ip: "10.99.0.2",
+    zone: "APPLICATION",
+    public: false,
+    version: "0.0.1",
+    capacity: 1,
+    queueLimit: 0,
+    timeoutMs: 100,
+    retryLimit: 0,
+    dependencies: [],
+    allowedCallers: ["gateway"],
+  });
+
+  const first = mesh.request({
+    source: "gateway",
+    target: "risk",
+    path: "/internal/risk",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(
+    () =>
+      mesh.request({
+        source: "gateway",
+        target: "risk",
+        path: "/internal/risk",
+      }),
+    /queue is full/,
+  );
+  assert.equal(calls, 1);
+  release();
+  await first;
+
+  mesh.setStatus("risk", "maintenance");
+  await assert.rejects(
+    () =>
+      mesh.request({
+        source: "gateway",
+        target: "risk",
+        path: "/internal/risk",
+      }),
+    /maintenance/,
+  );
+});
+
+test("a service outage fails closed before creating a payment", async () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const service = new PaymentService(backend, () => 1700000000000);
+  const merchant = service.registerMerchant({
+    name: "Merchant",
+    settlementAccountId: "merchant",
+  });
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  registerMeshService(mesh, "gateway");
+  registerMeshService(mesh, "auth", ["gateway"]);
+  registerMeshService(mesh, "risk", ["gateway"]);
+  mesh.setStatus("risk", "offline");
+  const api = new HackPayApi(service, "admin-test", undefined, undefined, mesh);
+
+  const response = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    { order_id: "outage-order", amount: 25, description: "outage" },
+    { "x-api-key": merchant.apiKey, "idempotency-key": "outage-order" },
+  );
+  assert.equal(response.status, 503);
+  assert.equal(response.body.error.code, "service_unavailable");
+  assert.equal(service.getPayment("pay_missing"), undefined);
+  assert.equal(backend.getAccount("merchant").balance, 0);
 });

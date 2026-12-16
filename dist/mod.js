@@ -618,13 +618,237 @@ var PaymentService = class {
   }
 };
 
+// src/core/service-mesh.ts
+var ServiceUnavailableError = class extends Error {
+  constructor(serviceId, message, reason) {
+    super(message);
+    this.serviceId = serviceId;
+    this.reason = reason;
+    this.name = "ServiceUnavailableError";
+  }
+};
+var ServiceMesh = class {
+  constructor(client, now = () => Date.now(), serviceTokens = /* @__PURE__ */ new Map()) {
+    this.client = client;
+    this.now = now;
+    this.serviceTokens = serviceTokens;
+    __publicField(this, "definitions", /* @__PURE__ */ new Map());
+    __publicField(this, "statuses", /* @__PURE__ */ new Map());
+    __publicField(this, "active", /* @__PURE__ */ new Map());
+    __publicField(this, "queued", /* @__PURE__ */ new Map());
+    __publicField(this, "waiters", /* @__PURE__ */ new Map());
+    __publicField(this, "exchanges", []);
+    __publicField(this, "maxExchanges", 250);
+  }
+  register(definition) {
+    if (this.definitions.has(definition.serviceId)) {
+      throw new Error(`Service already registered: ${definition.serviceId}`);
+    }
+    if (definition.capacity < 1 || definition.queueLimit < 0) {
+      throw new Error(`Invalid capacity for service: ${definition.serviceId}`);
+    }
+    this.definitions.set(definition.serviceId, {
+      ...definition,
+      dependencies: [...definition.dependencies],
+      allowedCallers: [...definition.allowedCallers]
+    });
+    this.statuses.set(definition.serviceId, "online");
+    this.active.set(definition.serviceId, 0);
+    this.queued.set(definition.serviceId, 0);
+    this.waiters.set(definition.serviceId, []);
+  }
+  setStatus(serviceId, status) {
+    this.requireDefinition(serviceId);
+    this.statuses.set(serviceId, status);
+  }
+  getStatus(serviceId) {
+    this.requireDefinition(serviceId);
+    return this.statuses.get(serviceId);
+  }
+  async request(input) {
+    const target = this.requireDefinition(input.target);
+    const source = this.requireDefinition(input.source);
+    const correlationId = input.correlationId ?? `corr_${Random.id(14)}`;
+    this.assertReachable(source, target);
+    const status = this.statuses.get(target.serviceId);
+    if (status === "offline" || status === "maintenance") {
+      throw new ServiceUnavailableError(
+        target.serviceId,
+        `Service ${target.serviceId} is ${status}`,
+        "offline"
+      );
+    }
+    await this.acquire(target, source.serviceId, input.path, correlationId);
+    try {
+      let lastError;
+      for (let attempt = 1; attempt <= target.retryLimit + 1; attempt += 1) {
+        try {
+          const response = await withTimeout(
+            this.client.fetch(`https://${target.hostname}${input.path}`, {
+              method: input.method ?? "POST",
+              origin: "server",
+              headers: {
+                "content-type": "application/json",
+                "x-hackpay-correlation-id": correlationId,
+                "x-hackpay-source": source.serviceId,
+                "x-hackpay-target": target.serviceId,
+                ...this.serviceTokens.has(target.serviceId) ? {
+                  "x-hackpay-service-token": this.serviceTokens.get(
+                    target.serviceId
+                  )
+                } : {}
+              },
+              body: JSON.stringify(input.payload ?? {})
+            }),
+            target.timeoutMs
+          );
+          this.record({
+            correlationId,
+            source: source.serviceId,
+            target: target.serviceId,
+            path: input.path,
+            attempt,
+            status: response.status,
+            at: this.now()
+          });
+          if (response.status >= 400) {
+            lastError = new ServiceUnavailableError(
+              target.serviceId,
+              `Service ${target.serviceId} returned ${response.status}`,
+              "http_error"
+            );
+            if (response.status >= 500) continue;
+            break;
+          }
+          return { correlationId, ...response };
+        } catch (error) {
+          lastError = error instanceof ServiceUnavailableError ? error : new ServiceUnavailableError(
+            target.serviceId,
+            `Service ${target.serviceId} request timed out`,
+            "timeout"
+          );
+          this.record({
+            correlationId,
+            source: source.serviceId,
+            target: target.serviceId,
+            path: input.path,
+            attempt,
+            status: "timeout",
+            at: this.now()
+          });
+        }
+      }
+      throw lastError ?? new ServiceUnavailableError(
+        target.serviceId,
+        "Service request failed",
+        "unknown"
+      );
+    } finally {
+      this.release(target.serviceId);
+    }
+  }
+  getTopology() {
+    return [...this.definitions.values()].map((definition) => ({
+      ...definition,
+      dependencies: [...definition.dependencies],
+      allowedCallers: [...definition.allowedCallers],
+      status: this.statuses.get(definition.serviceId),
+      active: this.active.get(definition.serviceId),
+      queued: this.queued.get(definition.serviceId)
+    }));
+  }
+  getExchanges() {
+    return this.exchanges.map((exchange) => ({ ...exchange }));
+  }
+  clearExchanges() {
+    this.exchanges.length = 0;
+  }
+  assertReachable(source, target) {
+    if (target.allowedCallers.length && !target.allowedCallers.includes(source.serviceId)) {
+      throw new ServiceUnavailableError(
+        target.serviceId,
+        `${source.serviceId} is not an allowed dependency of ${target.serviceId}`,
+        "rejected"
+      );
+    }
+  }
+  requireDefinition(serviceId) {
+    const definition = this.definitions.get(serviceId);
+    if (!definition) throw new Error(`Unknown service: ${serviceId}`);
+    return definition;
+  }
+  async acquire(target, source, path, correlationId) {
+    const current = this.active.get(target.serviceId);
+    if (current < target.capacity) {
+      this.active.set(target.serviceId, current + 1);
+      return;
+    }
+    const waiting = this.queued.get(target.serviceId);
+    if (waiting >= target.queueLimit) {
+      this.record({
+        correlationId,
+        source,
+        target: target.serviceId,
+        path,
+        attempt: 0,
+        status: "rejected",
+        at: this.now()
+      });
+      throw new ServiceUnavailableError(
+        target.serviceId,
+        `Service ${target.serviceId} queue is full`,
+        "capacity"
+      );
+    }
+    this.queued.set(target.serviceId, waiting + 1);
+    await new Promise((resolve) => {
+      this.waiters.get(target.serviceId).push(resolve);
+    });
+  }
+  release(serviceId) {
+    this.active.set(serviceId, Math.max(0, this.active.get(serviceId) - 1));
+    const waiter = this.waiters.get(serviceId).shift();
+    if (!waiter) return;
+    this.queued.set(serviceId, Math.max(0, this.queued.get(serviceId) - 1));
+    this.active.set(serviceId, this.active.get(serviceId) + 1);
+    waiter();
+  }
+  record(exchange) {
+    this.exchanges.push(exchange);
+    if (this.exchanges.length > this.maxExchanges) this.exchanges.shift();
+  }
+};
+async function withTimeout(promise, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(
+            new ServiceUnavailableError(
+              "unknown",
+              "Request timed out",
+              "timeout"
+            )
+          ),
+          timeoutMs
+        );
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // src/core/http-api.ts
 var HackPayApi = class {
-  constructor(service, adminKey, monitor, scenarios) {
-    this.service = service;
+  constructor(service2, adminKey, monitor, scenarios, mesh) {
+    this.service = service2;
     this.adminKey = adminKey;
     this.monitor = monitor;
     this.scenarios = scenarios;
+    this.mesh = mesh;
   }
   async handle(request) {
     try {
@@ -635,7 +859,8 @@ var HackPayApi = class {
           service: "hackpay",
           status: "online",
           backend: "offline",
-          monitor: this.monitor ? "ready" : "disabled"
+          monitor: this.monitor ? "ready" : "disabled",
+          network: this.mesh ? "native-simulated" : "not-configured"
         });
       }
       if (request.method === "GET" && path === "/v1/monitor/status") {
@@ -663,6 +888,20 @@ var HackPayApi = class {
           scenarios: this.scenarios?.getAll() ?? []
         });
       }
+      if (request.method === "GET" && path === "/v1/monitor/topology") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          services: this.mesh?.getTopology() ?? []
+        });
+      }
+      if (request.method === "GET" && path === "/v1/monitor/exchanges") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          exchanges: this.mesh?.getExchanges() ?? []
+        });
+      }
       if (request.method === "POST" && path === "/v1/merchants") {
         this.requireAdmin(request);
         const merchant = this.service.registerMerchant({
@@ -677,6 +916,7 @@ var HackPayApi = class {
       }
       if (request.method === "POST" && path === "/v1/checkout/sessions") {
         const merchant = this.requireMerchant(request);
+        await this.runServiceFlow("checkout.create", ["auth", "risk"], body);
         const session = this.service.createCheckoutSession({
           merchantId: merchant.merchantId,
           orderId: stringField(body, "order_id"),
@@ -720,6 +960,7 @@ var HackPayApi = class {
           );
         if (operation === "confirm") {
           this.requireCheckoutToken(request, session, query.checkout_token);
+          await this.runServiceFlow("payment.authorize", ["auth"], body);
           const checkout = this.service.authorizeCheckoutSession(
             sessionId,
             header(request, "x-checkout-token") ?? query.checkout_token ?? "",
@@ -732,6 +973,9 @@ var HackPayApi = class {
         }
         const merchant = this.requireMerchant(request);
         this.requirePaymentOwner(session.merchantId, merchant.merchantId);
+        await this.runServiceFlow("payment.capture", ["ledger", "settlement"], {
+          checkout_id: sessionId
+        });
         const payment = this.service.captureCheckoutSession(
           sessionId,
           merchant.merchantId
@@ -740,6 +984,7 @@ var HackPayApi = class {
       }
       if (request.method === "POST" && path === "/v1/payments") {
         const merchant = this.requireMerchant(request);
+        await this.runServiceFlow("payment.create", ["auth", "risk"], body);
         const payment = this.service.createPayment({
           merchantId: merchant.merchantId,
           orderId: stringField(body, "order_id"),
@@ -771,13 +1016,28 @@ var HackPayApi = class {
         this.requirePaymentOwner(existing.merchantId, merchant.merchantId);
         let payment;
         if (operation === "confirm") {
+          await this.runServiceFlow("payment.authorize", ["auth"], body);
           payment = this.service.confirmPayment(
             id,
             stringField(body, "buyer_account_id")
           );
         } else if (operation === "capture") {
+          await this.runServiceFlow(
+            "payment.capture",
+            ["ledger", "settlement"],
+            {
+              payment_id: id
+            }
+          );
           payment = this.service.capturePayment(id);
         } else {
+          await this.runServiceFlow(
+            "payment.refund",
+            ["ledger", "settlement"],
+            {
+              payment_id: id
+            }
+          );
           payment = this.service.refundPayment(id);
         }
         return this.ok({ success: true, payment });
@@ -828,6 +1088,24 @@ var HackPayApi = class {
         "Checkout token is invalid",
         401
       );
+    }
+  }
+  async runServiceFlow(operation, targets, payload) {
+    if (!this.mesh) return;
+    const correlationId = `corr_${Math.random().toString(36).slice(2, 14)}`;
+    try {
+      for (const target of targets) {
+        await this.mesh.request({
+          source: "gateway",
+          target,
+          path: `/internal/${operation}`,
+          payload: { operation, ...payload },
+          correlationId
+        });
+      }
+    } catch (error) {
+      const message = error instanceof ServiceUnavailableError ? error.message : "Internal payment service unavailable";
+      throw new PaymentError("service_unavailable", message, 503);
     }
   }
   ok(body) {
@@ -1296,6 +1574,114 @@ function createTransactionLabExtension(options = {}) {
 }
 
 // src/index.ts
+var SERVICE_DEFINITIONS = [
+  service(
+    "gateway",
+    "gateway.hackpay.test",
+    "10.77.0.10",
+    "PUBLIC_EDGE",
+    true,
+    [],
+    []
+  ),
+  service(
+    "auth",
+    "auth.hackpay.test",
+    "10.77.0.21",
+    "DMZ",
+    false,
+    ["gateway"],
+    ["gateway"]
+  ),
+  service(
+    "payments",
+    "payments.hackpay.test",
+    "10.77.0.22",
+    "APPLICATION",
+    false,
+    ["auth", "risk"],
+    ["gateway"]
+  ),
+  service(
+    "risk",
+    "risk.hackpay.test",
+    "10.77.0.23",
+    "APPLICATION",
+    false,
+    ["auth"],
+    ["gateway"]
+  ),
+  service(
+    "settlement",
+    "settlement.hackpay.test",
+    "10.77.0.24",
+    "RESTRICTED_FINANCIAL",
+    false,
+    ["ledger", "risk"],
+    ["gateway"]
+  ),
+  service(
+    "ledger",
+    "ledger.hackpay.test",
+    "10.77.0.25",
+    "RESTRICTED_FINANCIAL",
+    false,
+    ["payments"],
+    ["gateway"]
+  ),
+  service(
+    "queue",
+    "queue.hackpay.test",
+    "10.77.0.26",
+    "INTERNAL_SERVICES",
+    false,
+    ["payments", "risk", "settlement"],
+    ["gateway"]
+  ),
+  service(
+    "logs",
+    "logs.hackpay.test",
+    "10.77.0.27",
+    "INTERNAL_SERVICES",
+    false,
+    ["gateway", "payments", "risk", "settlement"],
+    ["gateway"]
+  ),
+  service(
+    "backup",
+    "backup.hackpay.test",
+    "10.77.0.28",
+    "CRITICAL_INFRASTRUCTURE",
+    false,
+    ["ledger", "logs"],
+    ["gateway"]
+  ),
+  service(
+    "monitor",
+    "monitor.hackpay.test",
+    "10.77.0.29",
+    "INTERNAL_SERVICES",
+    false,
+    ["logs", "queue"],
+    ["gateway"]
+  )
+];
+function service(serviceId, hostname, ip, zone, isPublic, dependencies, allowedCallers) {
+  return {
+    serviceId,
+    hostname,
+    ip,
+    zone,
+    public: isPublic,
+    version: "0.0.1",
+    capacity: isPublic ? 16 : 8,
+    queueLimit: isPublic ? 32 : 16,
+    timeoutMs: 1200,
+    retryLimit: 1,
+    dependencies,
+    allowedCallers
+  };
+}
 var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
   constructor() {
     super(...arguments);
@@ -1321,40 +1707,47 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     });
     const extensions = new ExtensionHost();
     extensions.register(createTransactionLabExtension());
-    const service = new PaymentService(backend, () => Date.now(), extensions);
+    const service2 = new PaymentService(backend, () => Date.now(), extensions);
     const monitor = new SecurityMonitor(extensions);
     const scenarios = new ScenarioEngine();
-    const demoMerchant = service.registerMerchant({
+    const serviceTokens = new Map(
+      SERVICE_DEFINITIONS.map((definition) => [
+        definition.serviceId,
+        Random.id(24)
+      ])
+    );
+    const mesh = new ServiceMesh(
+      {
+        fetch: (url, init) => import_hackhub_content_sdk.Http.fetch(url, init)
+      },
+      () => Date.now(),
+      serviceTokens
+    );
+    for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
+    const demoMerchant = service2.registerMerchant({
       name: "Demo Shop",
       settlementAccountId: "merchant-demo",
       webhookUrl: "https://shop-demo.test/webhooks/hackpay"
     });
     const api = new HackPayApi(
-      service,
+      service2,
       "hackpay-local-admin",
       monitor,
-      scenarios
+      scenarios,
+      mesh
     );
-    import_hackhub_content_sdk.Http.registerHost(
-      "hackpay.test",
-      import_hackhub_content_sdk.Http.createServer({
-        routes: [
-          {
-            path: "*",
-            method: "*",
-            handler: async (request) => {
-              const response = await api.handle({
-                method: request.method,
-                path: request.path,
-                headers: request.headers,
-                body: request.body
-              });
-              return import_hackhub_content_sdk.Http.json(response.body, response.status);
-            }
-          }
-        ]
-      })
-    );
+    import_hackhub_content_sdk.Http.registerHost("hackpay.test", this.createGateway(api));
+    import_hackhub_content_sdk.Http.registerHost("gateway.hackpay.test", this.createGateway(api));
+    for (const definition of SERVICE_DEFINITIONS.slice(1)) {
+      import_hackhub_content_sdk.Http.registerHost(
+        definition.hostname,
+        this.createInternalService(
+          definition,
+          serviceTokens.get(definition.serviceId)
+        )
+      );
+      this.ensureNetworkHost(definition.ip, definition.hostname);
+    }
     import_hackhub_content_sdk.Http.registerHost(
       "shop-demo.test",
       this.createDemoShop(
@@ -1443,12 +1836,81 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     this.unsubscribeTelemetry = [];
     this.unsubscribeInternal = [];
     import_hackhub_content_sdk.Http.unregisterHost("hackpay.test");
+    import_hackhub_content_sdk.Http.unregisterHost("gateway.hackpay.test");
     import_hackhub_content_sdk.Http.unregisterHost("shop-demo.test");
+    for (const definition of SERVICE_DEFINITIONS.slice(1)) {
+      import_hackhub_content_sdk.Http.unregisterHost(definition.hostname);
+      import_hackhub_content_sdk.Network.removeDomain(definition.hostname);
+    }
     import_hackhub_content_sdk.Network.removeDomain("hackpay.test");
+    import_hackhub_content_sdk.Network.removeDomain("gateway.hackpay.test");
     import_hackhub_content_sdk.Network.removeDomain("shop-demo.test");
   }
   ensurePaymentNetwork() {
     this.ensureNetworkHost(this.paymentServerIp, "hackpay.test");
+    this.ensureNetworkHost(this.paymentServerIp, "gateway.hackpay.test");
+  }
+  createGateway(api) {
+    return import_hackhub_content_sdk.Http.createServer({
+      routes: [
+        {
+          path: "*",
+          method: "*",
+          handler: async (request) => {
+            const response = await api.handle({
+              method: request.method,
+              path: request.path,
+              headers: request.headers,
+              body: request.body
+            });
+            return import_hackhub_content_sdk.Http.json(response.body, response.status);
+          }
+        }
+      ]
+    });
+  }
+  createInternalService(definition, serviceToken) {
+    const isAuthorized = (request) => request.headers["x-hackpay-service-token"] === serviceToken && definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
+    return import_hackhub_content_sdk.Http.createServer({
+      routes: [
+        {
+          path: "/internal/health",
+          method: "GET",
+          handler: (request) => {
+            if (!isAuthorized(request)) {
+              return import_hackhub_content_sdk.Http.json(
+                { error: "internal service authentication required" },
+                403
+              );
+            }
+            return import_hackhub_content_sdk.Http.json({
+              service: definition.serviceId,
+              status: "online",
+              version: definition.version,
+              correlation_id: request.headers["x-hackpay-correlation-id"]
+            });
+          }
+        },
+        {
+          path: "/internal/*",
+          method: "POST",
+          handler: (request) => {
+            if (!isAuthorized(request)) {
+              return import_hackhub_content_sdk.Http.json(
+                { error: "internal service authentication required" },
+                403
+              );
+            }
+            return import_hackhub_content_sdk.Http.json({
+              approved: true,
+              service: definition.serviceId,
+              version: definition.version,
+              correlation_id: request.headers["x-hackpay-correlation-id"]
+            });
+          }
+        }
+      ]
+    });
   }
   ensureNetworkHost(ip, domain) {
     if (!import_hackhub_content_sdk.Network.getSubnet(ip)) {

@@ -1,5 +1,6 @@
 import { PaymentError, PaymentService } from "./payment-service.js";
 import type { ScenarioEngine } from "./scenario-engine.js";
+import { ServiceMesh, ServiceUnavailableError } from "./service-mesh.js";
 import type { SecurityMonitor } from "./security-monitor.js";
 import type { ApiRequest, ApiResponse } from "./types.js";
 
@@ -9,6 +10,7 @@ export class HackPayApi {
     private readonly adminKey: string,
     private readonly monitor?: SecurityMonitor,
     private readonly scenarios?: ScenarioEngine,
+    private readonly mesh?: ServiceMesh,
   ) {}
 
   async handle(request: ApiRequest): Promise<ApiResponse> {
@@ -22,6 +24,7 @@ export class HackPayApi {
           status: "online",
           backend: "offline",
           monitor: this.monitor ? "ready" : "disabled",
+          network: this.mesh ? "native-simulated" : "not-configured",
         });
       }
 
@@ -54,6 +57,22 @@ export class HackPayApi {
         });
       }
 
+      if (request.method === "GET" && path === "/v1/monitor/topology") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          services: this.mesh?.getTopology() ?? [],
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/monitor/exchanges") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          exchanges: this.mesh?.getExchanges() ?? [],
+        });
+      }
+
       if (request.method === "POST" && path === "/v1/merchants") {
         this.requireAdmin(request);
         const merchant = this.service.registerMerchant({
@@ -69,6 +88,7 @@ export class HackPayApi {
 
       if (request.method === "POST" && path === "/v1/checkout/sessions") {
         const merchant = this.requireMerchant(request);
+        await this.runServiceFlow("checkout.create", ["auth", "risk"], body);
         const session = this.service.createCheckoutSession({
           merchantId: merchant.merchantId,
           orderId: stringField(body, "order_id"),
@@ -115,6 +135,7 @@ export class HackPayApi {
 
         if (operation === "confirm") {
           this.requireCheckoutToken(request, session, query.checkout_token);
+          await this.runServiceFlow("payment.authorize", ["auth"], body);
           const checkout = this.service.authorizeCheckoutSession(
             sessionId,
             header(request, "x-checkout-token") ?? query.checkout_token ?? "",
@@ -128,6 +149,9 @@ export class HackPayApi {
 
         const merchant = this.requireMerchant(request);
         this.requirePaymentOwner(session.merchantId, merchant.merchantId);
+        await this.runServiceFlow("payment.capture", ["ledger", "settlement"], {
+          checkout_id: sessionId,
+        });
         const payment = this.service.captureCheckoutSession(
           sessionId,
           merchant.merchantId,
@@ -137,6 +161,7 @@ export class HackPayApi {
 
       if (request.method === "POST" && path === "/v1/payments") {
         const merchant = this.requireMerchant(request);
+        await this.runServiceFlow("payment.create", ["auth", "risk"], body);
         const payment = this.service.createPayment({
           merchantId: merchant.merchantId,
           orderId: stringField(body, "order_id"),
@@ -170,13 +195,28 @@ export class HackPayApi {
         this.requirePaymentOwner(existing.merchantId, merchant.merchantId);
         let payment;
         if (operation === "confirm") {
+          await this.runServiceFlow("payment.authorize", ["auth"], body);
           payment = this.service.confirmPayment(
             id,
             stringField(body, "buyer_account_id"),
           );
         } else if (operation === "capture") {
+          await this.runServiceFlow(
+            "payment.capture",
+            ["ledger", "settlement"],
+            {
+              payment_id: id,
+            },
+          );
           payment = this.service.capturePayment(id);
         } else {
+          await this.runServiceFlow(
+            "payment.refund",
+            ["ledger", "settlement"],
+            {
+              payment_id: id,
+            },
+          );
           payment = this.service.refundPayment(id);
         }
         return this.ok({ success: true, payment });
@@ -242,6 +282,32 @@ export class HackPayApi {
         "Checkout token is invalid",
         401,
       );
+    }
+  }
+
+  private async runServiceFlow(
+    operation: string,
+    targets: string[],
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    if (!this.mesh) return;
+    const correlationId = `corr_${Math.random().toString(36).slice(2, 14)}`;
+    try {
+      for (const target of targets) {
+        await this.mesh.request({
+          source: "gateway",
+          target,
+          path: `/internal/${operation}`,
+          payload: { operation, ...payload },
+          correlationId,
+        });
+      }
+    } catch (error) {
+      const message =
+        error instanceof ServiceUnavailableError
+          ? error.message
+          : "Internal payment service unavailable";
+      throw new PaymentError("service_unavailable", message, 503);
     }
   }
 

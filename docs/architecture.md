@@ -1,12 +1,14 @@
 # HackPay architecture
 
-HackPay is split into three boundaries:
+HackPay is split into four boundaries:
 
 1. The payment domain, which must remain financially correct.
 2. The simulated network and HTTP integration, which makes the provider
    discoverable and observable in HackHub.
 3. The security/gameplay layer, which creates investigation and defense
    opportunities without changing the authoritative money rules.
+4. The service-mesh layer, which models the distributed provider topology and
+   routes internal calls through the SDK HTTP client when the mod is running.
 
 ## Runtime flow
 
@@ -53,6 +55,26 @@ evidence, investigation records and containment actions to those situations.
 The current security monitor records actual SDK events such as HTTP exchanges,
 network packet transfers, database updates, bank transfers and Wireshark
 sessions. It does not synthesize packet rows to make Wireshark look busy.
+
+## Phase 2 service mesh
+
+`src/core/service-mesh.ts` is the boundary between the payment API and the
+logical provider services. It adds service identity, zones, allowed callers,
+capacity, bounded queues, timeouts, retries and correlation IDs. A payment API
+request therefore performs the relevant internal calls before the financial
+service mutates the ledger.
+
+The mesh uses `Http.fetch` with `origin: "server"`. The calls are native
+simulated HTTP requests, but they are not external internet traffic. The
+service definitions, access lists and capacity counters are mod-owned state;
+they do not claim to be authoritative multiplayer infrastructure.
+
+Internal hosts are registered so the game can resolve and observe the topology.
+The current SDK surface does not provide a proven private-DNS or per-host
+server-origin ACL that can safely be applied here, so `public: false` is a
+logical mesh boundary rather than a claim that every native tool hides the
+hostname. The mesh remains the enforcement point for service-to-service
+access.
 
 ## Online boundary
 

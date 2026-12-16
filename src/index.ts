@@ -13,8 +13,129 @@ import { OfflineBackend } from "./core/offline-backend";
 import { PaymentService } from "./core/payment-service";
 import { SecurityMonitor } from "./core/security-monitor";
 import { ScenarioEngine } from "./core/scenario-engine";
+import { Random } from "./core/random";
+import { ServiceMesh, type ServiceDefinition } from "./core/service-mesh";
+import type { SecurityZone } from "./core/scenario-engine";
 import { signWebhook, verifyWebhook } from "./core/webhooks";
 import { createTransactionLabExtension } from "./extensions/transaction-lab";
+
+const SERVICE_DEFINITIONS: ServiceDefinition[] = [
+  service(
+    "gateway",
+    "gateway.hackpay.test",
+    "10.77.0.10",
+    "PUBLIC_EDGE",
+    true,
+    [],
+    [],
+  ),
+  service(
+    "auth",
+    "auth.hackpay.test",
+    "10.77.0.21",
+    "DMZ",
+    false,
+    ["gateway"],
+    ["gateway"],
+  ),
+  service(
+    "payments",
+    "payments.hackpay.test",
+    "10.77.0.22",
+    "APPLICATION",
+    false,
+    ["auth", "risk"],
+    ["gateway"],
+  ),
+  service(
+    "risk",
+    "risk.hackpay.test",
+    "10.77.0.23",
+    "APPLICATION",
+    false,
+    ["auth"],
+    ["gateway"],
+  ),
+  service(
+    "settlement",
+    "settlement.hackpay.test",
+    "10.77.0.24",
+    "RESTRICTED_FINANCIAL",
+    false,
+    ["ledger", "risk"],
+    ["gateway"],
+  ),
+  service(
+    "ledger",
+    "ledger.hackpay.test",
+    "10.77.0.25",
+    "RESTRICTED_FINANCIAL",
+    false,
+    ["payments"],
+    ["gateway"],
+  ),
+  service(
+    "queue",
+    "queue.hackpay.test",
+    "10.77.0.26",
+    "INTERNAL_SERVICES",
+    false,
+    ["payments", "risk", "settlement"],
+    ["gateway"],
+  ),
+  service(
+    "logs",
+    "logs.hackpay.test",
+    "10.77.0.27",
+    "INTERNAL_SERVICES",
+    false,
+    ["gateway", "payments", "risk", "settlement"],
+    ["gateway"],
+  ),
+  service(
+    "backup",
+    "backup.hackpay.test",
+    "10.77.0.28",
+    "CRITICAL_INFRASTRUCTURE",
+    false,
+    ["ledger", "logs"],
+    ["gateway"],
+  ),
+  service(
+    "monitor",
+    "monitor.hackpay.test",
+    "10.77.0.29",
+    "INTERNAL_SERVICES",
+    false,
+    ["logs", "queue"],
+    ["gateway"],
+  ),
+];
+
+function service(
+  serviceId: string,
+  hostname: string,
+  ip: string,
+  zone: SecurityZone,
+  isPublic: boolean,
+  dependencies: string[],
+  allowedCallers: string[],
+): ServiceDefinition {
+  return {
+    serviceId,
+    hostname,
+    ip,
+    zone,
+    public: isPublic,
+    version: "0.0.1",
+    capacity: isPublic ? 16 : 8,
+    queueLimit: isPublic ? 32 : 16,
+    timeoutMs: 1200,
+    retryLimit: 1,
+    dependencies,
+    allowedCallers,
+  };
+}
 
 @RegisterModPackage
 export default class HackPayMod extends Bootstrap {
@@ -45,6 +166,20 @@ export default class HackPayMod extends Bootstrap {
     const service = new PaymentService(backend, () => Date.now(), extensions);
     const monitor = new SecurityMonitor(extensions);
     const scenarios = new ScenarioEngine();
+    const serviceTokens = new Map(
+      SERVICE_DEFINITIONS.map((definition) => [
+        definition.serviceId,
+        Random.id(24),
+      ]),
+    );
+    const mesh = new ServiceMesh(
+      {
+        fetch: (url, init) => Http.fetch(url, init),
+      },
+      () => Date.now(),
+      serviceTokens,
+    );
+    for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
     const demoMerchant = service.registerMerchant({
       name: "Demo Shop",
       settlementAccountId: "merchant-demo",
@@ -55,28 +190,21 @@ export default class HackPayMod extends Bootstrap {
       "hackpay-local-admin",
       monitor,
       scenarios,
+      mesh,
     );
 
-    Http.registerHost(
-      "hackpay.test",
-      Http.createServer({
-        routes: [
-          {
-            path: "*",
-            method: "*",
-            handler: async (request) => {
-              const response = await api.handle({
-                method: request.method,
-                path: request.path,
-                headers: request.headers,
-                body: request.body,
-              });
-              return Http.json(response.body, response.status);
-            },
-          },
-        ],
-      }),
-    );
+    Http.registerHost("hackpay.test", this.createGateway(api));
+    Http.registerHost("gateway.hackpay.test", this.createGateway(api));
+    for (const definition of SERVICE_DEFINITIONS.slice(1)) {
+      Http.registerHost(
+        definition.hostname,
+        this.createInternalService(
+          definition,
+          serviceTokens.get(definition.serviceId)!,
+        ),
+      );
+      this.ensureNetworkHost(definition.ip, definition.hostname);
+    }
     Http.registerHost(
       "shop-demo.test",
       this.createDemoShop(
@@ -162,13 +290,90 @@ export default class HackPayMod extends Bootstrap {
     this.unsubscribeTelemetry = [];
     this.unsubscribeInternal = [];
     Http.unregisterHost("hackpay.test");
+    Http.unregisterHost("gateway.hackpay.test");
     Http.unregisterHost("shop-demo.test");
+    for (const definition of SERVICE_DEFINITIONS.slice(1)) {
+      Http.unregisterHost(definition.hostname);
+      Network.removeDomain(definition.hostname);
+    }
     Network.removeDomain("hackpay.test");
+    Network.removeDomain("gateway.hackpay.test");
     Network.removeDomain("shop-demo.test");
   }
 
   private ensurePaymentNetwork(): void {
     this.ensureNetworkHost(this.paymentServerIp, "hackpay.test");
+    this.ensureNetworkHost(this.paymentServerIp, "gateway.hackpay.test");
+  }
+
+  private createGateway(api: HackPayApi) {
+    return Http.createServer({
+      routes: [
+        {
+          path: "*",
+          method: "*",
+          handler: async (request) => {
+            const response = await api.handle({
+              method: request.method,
+              path: request.path,
+              headers: request.headers,
+              body: request.body,
+            });
+            return Http.json(response.body, response.status);
+          },
+        },
+      ],
+    });
+  }
+
+  private createInternalService(
+    definition: ServiceDefinition,
+    serviceToken: string,
+  ) {
+    const isAuthorized = (request: { headers: Record<string, string> }) =>
+      request.headers["x-hackpay-service-token"] === serviceToken &&
+      definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
+
+    return Http.createServer({
+      routes: [
+        {
+          path: "/internal/health",
+          method: "GET",
+          handler: (request) => {
+            if (!isAuthorized(request)) {
+              return Http.json(
+                { error: "internal service authentication required" },
+                403,
+              );
+            }
+            return Http.json({
+              service: definition.serviceId,
+              status: "online",
+              version: definition.version,
+              correlation_id: request.headers["x-hackpay-correlation-id"],
+            });
+          },
+        },
+        {
+          path: "/internal/*",
+          method: "POST",
+          handler: (request) => {
+            if (!isAuthorized(request)) {
+              return Http.json(
+                { error: "internal service authentication required" },
+                403,
+              );
+            }
+            return Http.json({
+              approved: true,
+              service: definition.serviceId,
+              version: definition.version,
+              correlation_id: request.headers["x-hackpay-correlation-id"],
+            });
+          },
+        },
+      ],
+    });
   }
 
   private ensureNetworkHost(ip: string, domain: string): void {
