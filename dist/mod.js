@@ -3013,7 +3013,7 @@ var SecurityOperationsCenter = class {
     const hasConfirmedSignal = related.some(
       (candidate) => candidate.status === "confirmed"
     );
-    const shouldAlert = event.severity === "high" || event.severity === "critical" || hasStableIdentity && related.filter((candidate) => candidate.category === event.category).length >= 3;
+    const shouldAlert = event.severity === "high" || event.severity === "critical" || hasStableIdentity && event.category !== "native_event" && event.category !== "network_observation" && related.filter((candidate) => candidate.category === event.category).length >= 3;
     if (!shouldAlert) return;
     const code = hasConfirmedSignal ? "confirmed_security_incident" : `correlated_${event.category}`;
     const existing = this.alerts.find(

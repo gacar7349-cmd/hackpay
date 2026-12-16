@@ -168,6 +168,8 @@ export class SecurityOperationsCenter {
       event.severity === "high" ||
       event.severity === "critical" ||
       (hasStableIdentity &&
+        event.category !== "native_event" &&
+        event.category !== "network_observation" &&
         related.filter((candidate) => candidate.category === event.category)
           .length >= 3);
     if (!shouldAlert) return;

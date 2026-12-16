@@ -500,6 +500,21 @@ test("ordinary external observations do not create SIEM incidents or leak payloa
   );
 });
 
+test("repeated normal HackPay health traffic stays informational", () => {
+  const soc = new SecurityOperationsCenter(() => 1_700_000_000_000);
+  const monitor = new SecurityMonitor(new ExtensionHost(), soc);
+
+  monitor.observeHttpRequest({ host: "hackpay.test", path: "/v1/health" });
+  monitor.observeHttpRequest({ host: "hackpay.test", path: "/v1/health" });
+  monitor.observeHttpRequest({ host: "hackpay.test", path: "/v1/health" });
+
+  assert.equal(soc.getStatus().openAlertCount, 0);
+  assert.equal(
+    soc.listEvents().every((event) => event.status === "observed"),
+    true,
+  );
+});
+
 test("scenario engine varies the attack opportunity per payment", () => {
   const values = [0, 0.4, 0.8, 0.2];
   const engine = new ScenarioEngine(
