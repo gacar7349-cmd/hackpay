@@ -1168,6 +1168,44 @@ var HackPayApi = class {
         });
         return { status: 201, body: { success: true, operation } };
       }
+      if (path === "/v1/player/scenarios" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        const enterprise = this.requireEnterprise();
+        return this.ok({
+          success: true,
+          definitions: enterprise.expertScenarios.definitions(),
+          instances: enterprise.expertScenarios.list(playerId)
+        });
+      }
+      if (path === "/v1/player/scenarios" && request.method === "POST") {
+        const playerId = this.requirePlayerIdentity(request);
+        const scenario = this.requireEnterprise().startExpertScenario({
+          scenarioId: stringField(body, "scenario_id"),
+          playerIdentityId: playerId,
+          operationId: stringField(body, "operation_id")
+        });
+        return { status: 201, body: { success: true, scenario } };
+      }
+      const scenarioAction = match(
+        path,
+        /^\/v1\/player\/scenarios\/([^/]+)\/(observe|analyze|complete)$/
+      );
+      if (request.method === "POST" && scenarioAction) {
+        const playerId = this.requirePlayerIdentity(request);
+        const enterprise = this.requireEnterprise();
+        const instanceId = scenarioAction[0];
+        const action2 = scenarioAction[1];
+        const scenario = action2 === "observe" ? enterprise.observeExpertScenario(
+          instanceId,
+          playerId,
+          stringField(body, "evidence_id")
+        ) : action2 === "analyze" ? enterprise.analyzeExpertScenario(
+          instanceId,
+          playerId,
+          stringField(body, "finding_id")
+        ) : enterprise.completeExpertScenario(instanceId, playerId);
+        return this.ok({ success: true, scenario });
+      }
       if (path === "/v1/player/jobs" && request.method === "GET") {
         const playerId = this.requirePlayerIdentity(request);
         return this.ok({
@@ -1628,7 +1666,7 @@ var HackPayApi = class {
   }
   async runServiceFlow(operation, targets, payload) {
     if (!this.mesh) return;
-    const correlationId = `corr_${Math.random().toString(36).slice(2, 14)}`;
+    const correlationId = `corr_${Random.id(10)}`;
     try {
       for (const target of targets) {
         await this.mesh.request({
@@ -1729,7 +1767,7 @@ function objectField(body, key, required = true) {
   return value;
 }
 function requestId(request) {
-  return header(request, "x-request-id") ?? `req_${Math.random().toString(36).slice(2, 14)}`;
+  return header(request, "x-request-id") ?? `req_${Random.id(10)}`;
 }
 function header(request, name) {
   const headers = request.headers ?? {};
@@ -3844,6 +3882,7 @@ var GameplayRewardLedger = class {
     __publicField(this, "rewards", /* @__PURE__ */ new Map());
     __publicField(this, "budgets", /* @__PURE__ */ new Map());
     __publicField(this, "claimKeys", /* @__PURE__ */ new Map());
+    __publicField(this, "economicClaims", /* @__PURE__ */ new Map());
     const raw = store?.get(key);
     const budgetRaw = store?.get(`${key}-budgets`);
     const saved = Array.isArray(raw) ? { rewards: raw, budgets: [] } : raw?.data;
@@ -3854,6 +3893,8 @@ var GameplayRewardLedger = class {
         this.rewards.set(reward.rewardId, { ...reward });
       if (reward.rewardId && reward.operationId)
         this.claimKeys.set(this.claimKey(reward), reward.rewardId);
+      if (reward.rewardId && reward.operationId)
+        this.economicClaims.set(this.economicKey(reward), reward.rewardId);
     }
     for (const budget of embeddedBudgets)
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
@@ -3892,6 +3933,11 @@ var GameplayRewardLedger = class {
     const claimKey = input.idempotencyKey ?? `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
     const existingId = this.claimKeys.get(claimKey);
     const existing = existingId ? this.rewards.get(existingId) : void 0;
+    const economicKey = `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}:${input.budgetId ?? input.budget}`;
+    const semanticId = this.economicClaims.get(economicKey);
+    const semanticExisting = semanticId ? this.rewards.get(semanticId) : void 0;
+    if (semanticExisting && !existing)
+      throw new Error("Reward economic claim already settled");
     if (existing) {
       const requestedBudgetId = input.budgetId ?? input.budget;
       if (existing.amount !== input.amount || existing.budgetId !== requestedBudgetId || existing.basis !== input.basis)
@@ -3942,6 +3988,7 @@ var GameplayRewardLedger = class {
     budget.claimed += input.amount;
     this.rewards.set(reward.rewardId, reward);
     this.claimKeys.set(claimKey, reward.rewardId);
+    this.economicClaims.set(economicKey, reward.rewardId);
     this.persist();
     return { ...reward };
   }
@@ -3972,6 +4019,9 @@ var GameplayRewardLedger = class {
   }
   claimKey(reward) {
     return reward.idempotencyKey ?? `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`;
+  }
+  economicKey(reward) {
+    return `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? ""}:${reward.budgetId ?? reward.budget}`;
   }
   persist() {
     this.store?.set(this.key, {
@@ -5475,6 +5525,376 @@ function clone4(value) {
   };
 }
 
+// src/gameplay/expert-scenarios.ts
+var DEFINITIONS = [
+  {
+    scenarioId: "payment-infrastructure-investigation",
+    title: "Payment Infrastructure Investigation",
+    summary: "Correlate gateway, risk, payment, settlement and monitoring evidence.",
+    systems: ["gateway", "risk", "payments", "settlement", "monitor"],
+    evidence: [
+      {
+        evidenceId: "gateway-correlation",
+        label: "Gateway correlation trail",
+        source: "gateway"
+      },
+      {
+        evidenceId: "risk-decision",
+        label: "Risk decision record",
+        source: "risk"
+      },
+      {
+        evidenceId: "settlement-delay",
+        label: "Settlement delay record",
+        source: "settlement"
+      }
+    ],
+    findings: [
+      {
+        findingId: "processing-order",
+        label: "Processing order reconstructed",
+        requiredEvidence: ["gateway-correlation", "risk-decision"]
+      },
+      {
+        findingId: "settlement-cause",
+        label: "Settlement cause isolated",
+        requiredEvidence: ["risk-decision", "settlement-delay"]
+      }
+    ],
+    economicConsequences: [
+      "review queue increases",
+      "settlement remains quarantined until reconciliation"
+    ]
+  },
+  {
+    scenarioId: "enterprise-security-research",
+    title: "Enterprise Security Research",
+    summary: "Compare service versions, permissions and policy evidence in an isolated scope.",
+    systems: ["identity", "firewall", "siem", "service-registry"],
+    evidence: [
+      {
+        evidenceId: "service-version",
+        label: "Service version inventory",
+        source: "service-registry"
+      },
+      {
+        evidenceId: "permission-boundary",
+        label: "Permission boundary",
+        source: "identity"
+      },
+      {
+        evidenceId: "policy-history",
+        label: "Policy version history",
+        source: "firewall"
+      }
+    ],
+    findings: [
+      {
+        findingId: "exposure-path",
+        label: "Exposure path documented",
+        requiredEvidence: ["service-version", "permission-boundary"]
+      },
+      {
+        findingId: "policy-gap",
+        label: "Policy gap reproduced in the sandbox",
+        requiredEvidence: ["permission-boundary", "policy-history"]
+      }
+    ],
+    economicConsequences: [
+      "security review budget is reserved",
+      "a validated report can enter the bounty workflow"
+    ]
+  },
+  {
+    scenarioId: "financial-reconciliation",
+    title: "Financial Reconciliation",
+    summary: "Reconcile synthetic payments, ledger references, queue state and settlement records.",
+    systems: ["payments", "ledger", "queue", "settlement", "treasury"],
+    evidence: [
+      {
+        evidenceId: "payment-reference",
+        label: "Payment booking reference",
+        source: "payments"
+      },
+      {
+        evidenceId: "ledger-postings",
+        label: "Balanced ledger postings",
+        source: "ledger"
+      },
+      {
+        evidenceId: "batch-state",
+        label: "Settlement batch state",
+        source: "settlement"
+      }
+    ],
+    findings: [
+      {
+        findingId: "ledger-balanced",
+        label: "Debit and credit totals reconcile",
+        requiredEvidence: ["payment-reference", "ledger-postings"]
+      },
+      {
+        findingId: "batch-reconciled",
+        label: "Settlement batch reconciled",
+        requiredEvidence: ["ledger-postings", "batch-state"]
+      }
+    ],
+    economicConsequences: [
+      "unreconciled funds remain reserved",
+      "a duplicate payout is prevented"
+    ]
+  },
+  {
+    scenarioId: "long-term-monitoring",
+    title: "Long-Term Monitoring Operation",
+    summary: "Build a repeatable, allowlisted observation workflow over virtual services.",
+    systems: ["monitor", "event-query", "operations", "jobs"],
+    evidence: [
+      {
+        evidenceId: "baseline-snapshot",
+        label: "Baseline service snapshot",
+        source: "monitor"
+      },
+      {
+        evidenceId: "change-event",
+        label: "Version or availability change",
+        source: "event-query"
+      },
+      {
+        evidenceId: "correlation-report",
+        label: "Correlated observation report",
+        source: "jobs"
+      }
+    ],
+    findings: [
+      {
+        findingId: "baseline-established",
+        label: "Baseline established",
+        requiredEvidence: ["baseline-snapshot"]
+      },
+      {
+        findingId: "change-correlated",
+        label: "Change correlated without guessing",
+        requiredEvidence: [
+          "baseline-snapshot",
+          "change-event",
+          "correlation-report"
+        ]
+      }
+    ],
+    economicConsequences: [
+      "monitoring capacity is consumed",
+      "periodic reward eligibility is evaluated by the server"
+    ]
+  },
+  {
+    scenarioId: "enterprise-incident",
+    title: "Enterprise Incident",
+    summary: "Contain and recover a multi-service incident using evidence and authorized workflows.",
+    systems: [
+      "siem",
+      "incident-response",
+      "identity",
+      "service-mesh",
+      "treasury"
+    ],
+    evidence: [
+      {
+        evidenceId: "correlated-alert",
+        label: "Correlated security alert",
+        source: "siem"
+      },
+      {
+        evidenceId: "affected-service",
+        label: "Affected service state",
+        source: "service-mesh"
+      },
+      {
+        evidenceId: "recovery-check",
+        label: "Recovery consistency check",
+        source: "incident-response"
+      }
+    ],
+    findings: [
+      {
+        findingId: "incident-scoped",
+        label: "Incident scope confirmed",
+        requiredEvidence: ["correlated-alert", "affected-service"]
+      },
+      {
+        findingId: "recovery-safe",
+        label: "Recovery is safe to resume",
+        requiredEvidence: ["affected-service", "recovery-check"]
+      }
+    ],
+    economicConsequences: [
+      "incident response costs are recorded",
+      "quarantined services require recovery approval"
+    ]
+  }
+];
+var ExpertScenarioService = class {
+  constructor(now = () => Date.now(), store, key = "expert-scenarios") {
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "instances", /* @__PURE__ */ new Map());
+    __publicField(this, "maxActive", 100);
+    const raw = store?.get(key);
+    if (!raw) return;
+    try {
+      const state = migrateState(raw, [], this.now());
+      for (const instance of state.data.slice(-250)) {
+        if (isInstance(instance))
+          this.instances.set(instance.instanceId, clone5(instance));
+      }
+    } catch {
+      store?.remove(key);
+    }
+  }
+  definitions() {
+    return DEFINITIONS.map(cloneDefinition);
+  }
+  start(input) {
+    const definition = this.requireDefinition(input.scenarioId);
+    const active = [...this.instances.values()].filter(
+      (instance2) => instance2.state === "active" && instance2.playerIdentityId === input.playerIdentityId
+    ).length;
+    if (active >= this.maxActive)
+      throw new Error("Active scenario limit exceeded");
+    const at = this.now();
+    const instance = {
+      instanceId: `scenario_${Random.id(12)}`,
+      scenarioId: definition.scenarioId,
+      playerIdentityId: input.playerIdentityId,
+      operationId: input.operationId,
+      state: "active",
+      stateVersion: 1,
+      startedAt: at,
+      updatedAt: at,
+      observedEvidence: [],
+      acceptedFindings: [],
+      consequences: []
+    };
+    this.instances.set(instance.instanceId, instance);
+    this.persist();
+    return clone5(instance);
+  }
+  observe(instanceId, evidenceId) {
+    const instance = this.requireActive(instanceId);
+    const definition = this.requireDefinition(instance.scenarioId);
+    if (!definition.evidence.some(
+      (evidence) => evidence.evidenceId === evidenceId
+    ))
+      throw new Error("Evidence is not available in this scenario");
+    if (!instance.observedEvidence.includes(evidenceId))
+      instance.observedEvidence.push(evidenceId);
+    this.touch(instance);
+    return clone5(instance);
+  }
+  analyze(instanceId, findingId) {
+    const instance = this.requireActive(instanceId);
+    const definition = this.requireDefinition(instance.scenarioId);
+    const finding = definition.findings.find(
+      (candidate) => candidate.findingId === findingId
+    );
+    if (!finding) throw new Error("Finding is not available in this scenario");
+    if (!finding.requiredEvidence.every(
+      (id) => instance.observedEvidence.includes(id)
+    ))
+      throw new Error("Required evidence is incomplete");
+    if (!instance.acceptedFindings.includes(findingId))
+      instance.acceptedFindings.push(findingId);
+    this.touch(instance);
+    return clone5(instance);
+  }
+  complete(instanceId) {
+    const instance = this.requireActive(instanceId);
+    const definition = this.requireDefinition(instance.scenarioId);
+    if (!definition.findings.every(
+      (finding) => instance.acceptedFindings.includes(finding.findingId)
+    ))
+      throw new Error("Scenario findings are incomplete");
+    instance.state = "completed";
+    instance.consequences = [...definition.economicConsequences];
+    this.touch(instance);
+    return clone5(instance);
+  }
+  fail(instanceId, reason) {
+    const instance = this.requireActive(instanceId);
+    instance.state = "failed";
+    instance.lastError = reason.slice(0, 240);
+    this.touch(instance);
+    return clone5(instance);
+  }
+  abandon(instanceId) {
+    const instance = this.requireActive(instanceId);
+    instance.state = "abandoned";
+    this.touch(instance);
+    return clone5(instance);
+  }
+  list(playerIdentityId) {
+    return [...this.instances.values()].filter(
+      (instance) => !playerIdentityId || instance.playerIdentityId === playerIdentityId
+    ).map(clone5);
+  }
+  get(instanceId) {
+    const instance = this.instances.get(instanceId);
+    return instance ? clone5(instance) : void 0;
+  }
+  requireActive(instanceId) {
+    const instance = this.instances.get(instanceId);
+    if (!instance) throw new Error(`Unknown scenario: ${instanceId}`);
+    if (instance.state !== "active")
+      throw new Error(`Scenario is ${instance.state}`);
+    return instance;
+  }
+  requireDefinition(scenarioId) {
+    const definition = DEFINITIONS.find(
+      (candidate) => candidate.scenarioId === scenarioId
+    );
+    if (!definition) throw new Error(`Unknown expert scenario: ${scenarioId}`);
+    return definition;
+  }
+  touch(instance) {
+    instance.updatedAt = this.now();
+    instance.stateVersion += 1;
+    this.persist();
+  }
+  persist() {
+    this.store?.set(this.key, {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: [...this.instances.values()].slice(-250)
+    });
+  }
+};
+function isInstance(value) {
+  if (!value || typeof value !== "object") return false;
+  const instance = value;
+  return typeof instance.instanceId === "string" && typeof instance.scenarioId === "string" && typeof instance.playerIdentityId === "string" && typeof instance.operationId === "string" && Array.isArray(instance.observedEvidence) && Array.isArray(instance.acceptedFindings);
+}
+function clone5(instance) {
+  return {
+    ...instance,
+    observedEvidence: [...instance.observedEvidence],
+    acceptedFindings: [...instance.acceptedFindings],
+    consequences: [...instance.consequences]
+  };
+}
+function cloneDefinition(definition) {
+  return {
+    ...definition,
+    systems: [...definition.systems],
+    evidence: definition.evidence.map((evidence) => ({ ...evidence })),
+    findings: definition.findings.map((finding) => ({
+      ...finding,
+      requiredEvidence: [...finding.requiredEvidence]
+    })),
+    economicConsequences: [...definition.economicConsequences]
+  };
+}
+
 // src/enterprise/runtime.ts
 var EnterpriseRuntime = class {
   constructor(options) {
@@ -5501,6 +5921,7 @@ var EnterpriseRuntime = class {
     __publicField(this, "bounties");
     __publicField(this, "jobHandlers");
     __publicField(this, "integrationMode");
+    __publicField(this, "expertScenarios");
     __publicField(this, "now");
     __publicField(this, "adminKey");
     __publicField(this, "stateStore");
@@ -5508,6 +5929,10 @@ var EnterpriseRuntime = class {
     this.now = options.now ?? (() => Date.now());
     this.adminKey = options.adminKey ?? "hackpay-local-admin";
     this.integrationMode = new IntegrationModeController();
+    this.expertScenarios = new ExpertScenarioService(
+      this.now,
+      options.stateStore
+    );
     this.stateStore = options.stateStore;
     this.registry = new EnterpriseRegistry(this.now);
     this.tickets = new SupportTicketService(this.now);
@@ -5648,6 +6073,11 @@ var EnterpriseRuntime = class {
         "POST /v1/payments/{id}/confirm",
         "POST /v1/payments/{id}/capture",
         "POST /v1/payments/{id}/refund",
+        "GET /v1/player/scenarios",
+        "POST /v1/player/scenarios",
+        "POST /v1/player/scenarios/{id}/observe",
+        "POST /v1/player/scenarios/{id}/analyze",
+        "POST /v1/player/scenarios/{id}/complete",
         "GET /v1/admin/economy",
         "GET /v1/admin/settlements"
       ],
@@ -5729,8 +6159,24 @@ var EnterpriseRuntime = class {
       ]
     };
   }
-  getIdentityPortal() {
+  getIdentityPortal(adminKey) {
+    const authorized = adminKey === this.adminKey;
+    if (!authorized) {
+      return {
+        access: "restricted",
+        message: "Administrative identity details require authorized access.",
+        identities: this.options.security.identities.list().map((identity) => ({
+          identityId: identity.identityId,
+          kind: identity.kind,
+          displayName: identity.displayName,
+          zone: identity.zone
+        })),
+        sessions: [],
+        policies: []
+      };
+    }
     return {
+      access: "authorized",
       identities: this.options.security.identities.list(),
       sessions: this.options.security.identities.listSessions().map((session) => ({
         sessionId: session.sessionId,
@@ -5875,8 +6321,40 @@ var EnterpriseRuntime = class {
       bounties: {
         bounties: this.bounties.listBounties(),
         reports: this.bounties.listReports()
+      },
+      expertScenarios: {
+        definitions: this.expertScenarios.definitions(),
+        instances: this.expertScenarios.list()
       }
     };
+  }
+  startExpertScenario(input) {
+    this.capabilities.require(input.playerIdentityId, "operations:create");
+    const operation = this.operations.list().find((candidate) => candidate.operationId === input.operationId);
+    if (!operation || operation.playerIdentityId !== input.playerIdentityId)
+      throw new Error("Operation is not owned by the player");
+    return this.expertScenarios.start(input);
+  }
+  observeExpertScenario(instanceId, playerIdentityId, evidenceId) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "events:read");
+    return this.expertScenarios.observe(instanceId, evidenceId);
+  }
+  analyzeExpertScenario(instanceId, playerIdentityId, findingId) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "events:read");
+    return this.expertScenarios.analyze(instanceId, findingId);
+  }
+  completeExpertScenario(instanceId, playerIdentityId) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "operations:create");
+    return this.expertScenarios.complete(instanceId);
   }
   runDailyOperations() {
     this.syncFromMesh();
@@ -6034,53 +6512,25 @@ var import_hackhub_content_sdk3 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/portal.html
 var portal_default = `<!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <style>
-    :root { color-scheme: dark; font-family: Inter, Arial, sans-serif; background: #10131d; color: #eef2ff; }
-    body { margin: 0; padding: 28px; background: linear-gradient(135deg, #12182a, #17132a); min-height: 100vh; }
-    header { border-bottom: 1px solid #3e4b70; margin-bottom: 18px; padding-bottom: 14px; }
-    h1 { margin: 0 0 6px; font-size: 24px; } p { color: #aeb9d8; }
-    button { background: #5268d8; color: white; border: 0; border-radius: 6px; padding: 9px 13px; margin-right: 8px; cursor: pointer; }
-    button.secondary { background: #27314c; } button:hover { filter: brightness(1.15); }
-    pre { white-space: pre-wrap; background: #0a0d16; border: 1px solid #303b5e; border-radius: 8px; padding: 14px; overflow: auto; }
-    .badge { display: inline-block; color: #9ff0c0; background: #163d30; border-radius: 999px; padding: 3px 9px; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <header><span class="badge">HACKPAY CORPORATE</span><h1>Enterprise Portal</h1><p>Shared offline runtime \u2022 creator-online contract</p></header>
-  <label>Admin key (admin portal only): <input id="access" type="password" placeholder="optional" /></label>
-  <button onclick="refreshPortal()">Refresh data</button>
-  <button class="secondary" onclick="rotateKey()">Rotate merchant key</button>
-  <button class="secondary" onclick="submitTicket()">Create support ticket</button>
-  <button class="secondary" onclick="clearPortal()">Clear view</button>
-  <pre id="output">Loading\u2026</pre>
-  <script>
-    function show(value) { document.getElementById('output').textContent = JSON.stringify(value, null, 2); }
-    function refreshPortal() {
-      try { show(typeof getPortalData === 'function' ? getPortalData(document.getElementById('access').value) : { error: 'Portal export unavailable' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function rotateKey() {
-      try { show(typeof rotateMerchantKey === 'function' ? rotateMerchantKey() : { error: 'Key rotation is only available in the merchant portal' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function submitTicket() {
-      try { show(typeof window.createTicket === 'function' ? window.createTicket() : { error: 'Ticket creation is only available in the support portal' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function clearPortal() { document.getElementById('output').textContent = ''; }
-    refreshPortal();
-  </script>
-</body>
-</html>
+<html><head><meta charset="utf-8"><style>
+:root{color-scheme:dark;font:14px Inter,Arial,sans-serif;background:#0d1424;color:#edf2ff}body{margin:0;padding:24px;background:linear-gradient(135deg,#101a2d,#1b1630);min-height:100vh}header{border-bottom:1px solid #3c4d72;padding-bottom:14px;margin-bottom:16px}.brand{color:#8fe0c0;font-size:12px;letter-spacing:.12em}.title{font-size:25px;margin:6px 0}.subtitle{color:#aab8d6}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button{background:#5268d8;color:#fff;border:0;border-radius:6px;padding:9px 13px;cursor:pointer}button.secondary{background:#263451}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.metric,.panel{background:#17243d;border:1px solid #304369;border-radius:9px;padding:12px}.metric small{display:block;color:#9eafd0;text-transform:uppercase;font-size:11px}.metric strong{display:block;font-size:22px;margin-top:5px}.panel{margin-top:12px}.panel h2{margin:0 0 9px;color:#cbd6ff;font-size:16px}.list{display:grid;gap:7px}.row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #293a5d;padding:7px 0}.row:last-child{border-bottom:0}.key{color:#9eafd0}.value{text-align:right;overflow-wrap:anywhere}.raw{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px;max-height:45vh;overflow:auto}input{background:#0b1220;border:1px solid #405277;color:#fff;border-radius:5px;padding:8px}
+</style></head>
+<body><header><div class="brand">HACKPAY / ENTERPRISE FINANCE</div><div class="title" id="title">Corporate Portal</div><div class="subtitle">Operational data from the local HackPay runtime.</div></header><div class="toolbar"><input id="access" type="password" placeholder="Admin key, if required"><button id="refresh">Refresh</button><button id="rotate" class="secondary">Rotate merchant key</button><button id="ticket" class="secondary">Create support ticket</button><button id="rawToggle" class="secondary">Developer JSON</button></div><main id="content">Loading\u2026</main><pre id="raw" class="raw"></pre>
+<script>
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};
+const show=(v)=>v===null||v===undefined?'\u2014':typeof v==='object'?JSON.stringify(v):String(v);
+function render(data){const root=document.getElementById('content');root.replaceChildren();if(!data||typeof data!=='object'){root.textContent=show(data);return}const entries=Object.entries(data);const summary=el('div',{className:'summary'});entries.filter(([,v])=>typeof v!=='object').slice(0,6).forEach(([key,value])=>{const metric=el('div',{className:'metric'});metric.append(el('small',{text:key}),el('strong',{text:show(value)}));summary.append(metric)});root.append(summary);entries.filter(([,v])=>Array.isArray(v)||typeof v==='object').slice(0,8).forEach(([key,value])=>{const panel=el('section',{className:'panel'});panel.append(el('h2',{text:key}));const list=el('div',{className:'list'});if(Array.isArray(value)){value.slice(0,20).forEach((item,index)=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:\`\${index+1}\`}),el('span',{className:'value',text:show(item)}));list.append(row)})}else Object.entries(value||{}).slice(0,20).forEach(([child,val])=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:child}),el('span',{className:'value',text:show(val)}));list.append(row)});panel.append(list);root.append(panel)})}
+function refresh(){try{const data=typeof getPortalData==='function'?getPortalData(document.getElementById('access').value):{error:'Portal export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}
+function rotate(){try{const data=typeof rotateMerchantKey==='function'?rotateMerchantKey():{error:'Key rotation is only available in the merchant portal'};render(data)}catch(error){render({error:String(error)})}}
+function ticket(){try{const data=typeof createTicket==='function'?createTicket():{error:'Ticket creation is only available in the support portal'};render(data)}catch(error){render({error:String(error)})}}
+document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('rotate').addEventListener('click',rotate);document.getElementById('ticket').addEventListener('click',ticket);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
+</script></body></html>
 `;
 
 // src/applications/pages/developer.html
-var developer_default = `<!doctype html>
-<html><head><meta charset="utf-8"><style>body{margin:0;padding:28px;background:#111827;color:#eef2ff;font-family:Arial}h1{color:#8ea2ff}pre{white-space:pre-wrap;background:#070a12;padding:16px;border-radius:8px}button{padding:10px;background:#5368db;color:#fff;border:0;border-radius:5px}</style></head>
-<body><h1>HackPay Developer Portal</h1><p>Build against the same checkout, payment and webhook contracts used by the demo merchant.</p><button onclick="loadDocs()">Load API documentation</button><pre id="docs">Press the button to inspect the local contract.</pre><script>function loadDocs(){document.getElementById('docs').textContent=JSON.stringify(typeof getDeveloperDocs==='function'?getDeveloperDocs():{error:'Developer export unavailable'},null,2)}loadDocs();</script></body></html>
+var developer_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px;background:#0f1729;color:#edf2ff;font:14px Arial}h1{color:#9eb0ff}.toolbar{display:flex;gap:8px;flex-wrap:wrap}button{padding:9px 13px;background:#5268d8;color:#fff;border:0;border-radius:6px}section{margin-top:14px;padding:14px;background:#182641;border:1px solid #33476f;border-radius:8px}li{margin:7px 0;color:#d4def9}pre{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px}</style></head><body><h1>HackPay Developer Portal</h1><p>Build against the versioned checkout, payment, webhook and player-tool contracts.</p><div class="toolbar"><button id="load">Load reference</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>
+const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);return n};function render(data){const root=document.getElementById('view');root.replaceChildren();if(!data||typeof data!=='object'){root.append(el('p',data));return}const intro=el('section');intro.append(el('h2',\`API version: \${data.version||'unknown'}\`),el('p',data.baseUrl||'Local contract'));root.append(intro);['endpoints','authentication','permissions','errorCodes','changelog'].forEach(key=>{if(!data[key])return;const section=el('section');section.append(el('h2',key));const list=el('ul');(Array.isArray(data[key])?data[key]:[data[key]]).slice(0,40).forEach(item=>list.append(el('li',typeof item==='object'?JSON.stringify(item):item)));section.append(list);root.append(section)})}function load(){try{const data=typeof getDeveloperDocs==='function'?getDeveloperDocs():{error:'Developer export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('load').addEventListener('click',load);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});load();
+</script></body></html>
 `;
 
 // src/applications/websites.ts
@@ -6217,15 +6667,15 @@ var import_hackhub_content_sdk4 = require("@hotbunny/hackhub-content-sdk");
 // src/applications/pages/app.html
 var app_default = `<!doctype html>
 <html><head><meta charset="utf-8"><style>
-body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:12px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}
+body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar,.nav{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.nav button{background:#18233b;border:1px solid #3b4d79}.nav button.selected{background:#5b74e6}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card,.section{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:10px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}
 </style></head>
-<body><h2>HackPay Enterprise Operations</h2><p>Live data from the registered HackPay service runtime.</p><div class="toolbar"><button id="refresh">Refresh data</button><button id="action">Run safe operation</button><button class="secondary" id="rawToggle">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
+<body><h2 id="title">HackPay Enterprise Application</h2><p id="subtitle">Loading application profile\u2026</p><nav id="nav" class="nav"></nav><div class="toolbar"><button id="refresh">Refresh data</button><button id="action" hidden>Run operation</button><button class="secondary" id="rawToggle">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
 <script>
-const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};
-const display=(value)=>value===null||value===undefined?'\u2014':typeof value==='object'?JSON.stringify(value):String(value);
-function render(value){const root=document.getElementById('view');root.replaceChildren();if(!value||typeof value!=='object'){root.textContent=display(value);return}const grid=el('div',{className:'grid'});Object.entries(value).filter(([,item])=>typeof item!=='object').slice(0,8).forEach(([key,item])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:display(item)}));grid.append(card)});root.append(grid);Object.entries(value).filter(([,item])=>Array.isArray(item)||typeof item==='object').forEach(([key,item])=>{const section=el('div',{className:'section'});section.append(el('h3',{text:key}));if(Array.isArray(item)&&item.length&&typeof item[0]==='object'){const table=el('table');const head=el('thead');const row=el('tr');const keys=[...new Set(item.flatMap(object=>Object.keys(object)))].slice(0,7);keys.forEach(column=>row.append(el('th',{text:column})));head.append(row);const body=el('tbody');item.slice(0,40).forEach(object=>{const dataRow=el('tr');keys.forEach(column=>dataRow.append(el('td',{text:display(object[column])})));body.append(dataRow)});table.append(head,body);section.append(table)}else{const pre=el('pre',{text:JSON.stringify(item,null,2)});pre.style.display='block';section.append(pre)}root.append(section)})}
-function refresh(){try{const value=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
-function action(){try{const value=typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};const display=value=>value===null||value===undefined?'\u2014':typeof value==='object'?JSON.stringify(value):String(value);let currentData={};let selectedSection='';
+function render(value){currentData=value||{};const root=document.getElementById('view');root.replaceChildren();if(!value||typeof value!=='object'){root.textContent=display(value);return}const entries=Object.entries(value).filter(([key])=>!selectedSection||key===selectedSection);const grid=el('div',{className:'grid'});entries.filter(([,item])=>typeof item!=='object').slice(0,8).forEach(([key,item])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:display(item)}));grid.append(card)});if(grid.childElementCount)root.append(grid);entries.filter(([,item])=>Array.isArray(item)||typeof item==='object').slice(0,8).forEach(([key,item])=>{const section=el('section',{className:'section'});section.append(el('h3',{text:key}));if(Array.isArray(item)&&item.length&&typeof item[0]==='object'){const table=el('table');const row=el('tr');const keys=[...new Set(item.flatMap(object=>Object.keys(object)))].slice(0,7);keys.forEach(column=>row.append(el('th',{text:column})));const head=el('thead');head.append(row);const body=el('tbody');item.slice(0,40).forEach(object=>{const dataRow=el('tr');keys.forEach(column=>dataRow.append(el('td',{text:display(object[column])})));body.append(dataRow)});table.append(head,body);section.append(table)}else{const detail=el('pre',{text:JSON.stringify(item,null,2)});detail.style.display='block';section.append(detail)}root.append(section)})}
+function renderNav(profile){document.getElementById('title').textContent=profile?.title||'HackPay Enterprise Application';document.getElementById('subtitle').textContent=profile?.subtitle||'Runtime data';const nav=document.getElementById('nav');nav.replaceChildren();(profile?.sections||[]).forEach(section=>{const button=el('button',{text:section});button.addEventListener('click',()=>{selectedSection=selectedSection===section?'':section;renderNav(profile);render(currentData)});if(selectedSection===section)button.className='selected';nav.append(button)});const action=document.getElementById('action');action.hidden=typeof runAppAction!=='function';if(profile?.actionLabel)action.textContent=profile.actionLabel}
+function refresh(){try{const profile=typeof getAppProfile==='function'?getAppProfile():{};renderNav(profile);const value=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
+function action(){try{const value=typeof runAppAction==='function'?runAppAction():{error:'No authorized action configured'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
 document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('action').addEventListener('click',action);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
 </script></body></html>
 `;
@@ -6248,7 +6698,13 @@ var HackPaySentinel = class extends HackPayDesktopApp {
     __publicField(this, "Title", "HackPay Sentinel \u2014 SIEM & SOC");
     __publicField(this, "Exports", {
       getAppData: () => getEnterpriseRuntime().getSentinelData(),
-      runAppAction: () => getEnterpriseRuntime().runDailyOperations()
+      runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
+      getAppProfile: () => ({
+        title: "HackPay Sentinel",
+        subtitle: "Security operations, incidents and evidence correlation",
+        sections: ["status", "events", "alerts", "incidents", "query"],
+        actionLabel: "Run authorized daily checks"
+      })
     });
   }
 };
@@ -6261,7 +6717,12 @@ var HackPayNetworkManager = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Network Manager");
     __publicField(this, "Title", "HackPay Network Manager");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getNetworkManagerData()
+      getAppData: () => getEnterpriseRuntime().getNetworkManagerData(),
+      getAppProfile: () => ({
+        title: "HackPay Network Manager",
+        subtitle: "Service topology, zones, dependencies and capacity",
+        sections: ["services", "topology", "exchanges", "policies", "firewall"]
+      })
     });
   }
 };
@@ -6274,19 +6735,49 @@ var HackPayFinancialOperations = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Financial Operations");
     __publicField(this, "Title", "HackPay Financial Operations");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getFinancialOperationsData()
+      getAppData: () => getEnterpriseRuntime().getFinancialOperationsData(),
+      getAppProfile: () => ({
+        title: "HackPay Financial Operations",
+        subtitle: "Ledger, treasury, liquidity, budgets and settlements",
+        sections: ["payments", "ledger", "treasury", "budgets", "settlements"]
+      })
     });
   }
 };
 HackPayFinancialOperations = __decorateClass([
   import_hackhub_content_sdk4.RegisterApp
 ], HackPayFinancialOperations);
+var HackPayIdentityManager = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Identity Manager");
+    __publicField(this, "Title", "HackPay Identity Manager");
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getIdentityPortal("hackpay-local-admin"),
+      getAppProfile: () => ({
+        title: "HackPay Identity Manager",
+        subtitle: "Authorized identities, sessions, policies and key versions",
+        sections: ["identities", "sessions", "policies"]
+      })
+    });
+  }
+};
+HackPayIdentityManager = __decorateClass([
+  import_hackhub_content_sdk4.RegisterApp
+], HackPayIdentityManager);
 var HackPayForensics = class extends HackPayDesktopApp {
   constructor() {
     super(...arguments);
     __publicField(this, "AppName", "HackPay Forensics");
     __publicField(this, "Title", "HackPay Forensics");
-    __publicField(this, "Exports", { getAppData: () => getEnterpriseRuntime().getForensicsData() });
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getForensicsData(),
+      getAppProfile: () => ({
+        title: "HackPay Forensics Workbench",
+        subtitle: "Evidence integrity, event timelines and investigation cases",
+        sections: ["cases", "events", "incidents", "eventQuery"]
+      })
+    });
   }
 };
 HackPayForensics = __decorateClass([
@@ -6299,7 +6790,19 @@ var HackPayAdministration = class extends HackPayDesktopApp {
     __publicField(this, "Title", "HackPay Administration");
     __publicField(this, "Exports", {
       getAppData: () => getEnterpriseRuntime().getAdminPortal(),
-      runAppAction: () => getEnterpriseRuntime().runDailyOperations()
+      runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
+      getAppProfile: () => ({
+        title: "HackPay Enterprise Control",
+        subtitle: "Company state, budgets, maintenance and integration mode",
+        sections: [
+          "services",
+          "employees",
+          "maintenance",
+          "economy",
+          "integration"
+        ],
+        actionLabel: "Run authorized enterprise checks"
+      })
     });
   }
 };
@@ -6311,7 +6814,14 @@ var HackPayServiceDesk = class extends HackPayDesktopApp {
     super(...arguments);
     __publicField(this, "AppName", "HackPay Service Desk");
     __publicField(this, "Title", "HackPay Service Desk");
-    __publicField(this, "Exports", { getAppData: () => getEnterpriseRuntime().getSupportPortal() });
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getSupportPortal(),
+      getAppProfile: () => ({
+        title: "HackPay Service Desk",
+        subtitle: "Support tickets, ownership and operational follow-up",
+        sections: ["tickets", "employees"]
+      })
+    });
   }
 };
 HackPayServiceDesk = __decorateClass([
@@ -6322,9 +6832,9 @@ HackPayServiceDesk = __decorateClass([
 var import_hackhub_content_sdk5 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/mobile.html
-var mobile_default = `<!doctype html>
-<html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#10131d;color:#eef2ff;font-family:Arial}h2{margin-top:0;color:#9eb0ff}button{padding:9px;background:#5268d8;color:white;border:0;border-radius:6px;margin:4px}pre{white-space:pre-wrap;background:#080b13;padding:12px;border-radius:8px}</style></head>
-<body><h2>HackPay Mobile</h2><button onclick="refresh()">Refresh</button><button onclick="notifyUser()">Notify</button><pre id="view">Loading\u2026</pre><script>function refresh(){document.getElementById('view').textContent=JSON.stringify(typeof getMobileData==='function'?getMobileData():{error:'Mobile export unavailable'},null,2)}function notifyUser(){if(window.HackhubSDK&&HackhubSDK.Phone)HackhubSDK.Phone.alert({title:'HackPay',message:'Security state refreshed.'});}refresh();</script></body></html>
+var mobile_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#10131d;color:#eef2ff;font:14px Arial}h2{color:#9eb0ff}.toolbar{display:flex;gap:6px}button{padding:9px;background:#5268d8;color:#fff;border:0;border-radius:6px}.cards{display:grid;gap:8px;margin-top:12px}.card{padding:12px;background:#1a2740;border:1px solid #354970;border-radius:8px}.label{color:#9eb0d0;font-size:11px;text-transform:uppercase}.value{margin-top:5px;font-size:18px}pre{display:none;white-space:pre-wrap;background:#080b13;padding:12px;border-radius:8px}</style></head><body><h2 id="title">HackPay Mobile</h2><div class="toolbar"><button id="refresh">Refresh</button><button id="notify">Notify</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>
+const el=(tag,props={})=>{const n=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')n.textContent=String(value);else if(key==='className')n.className=String(value)});return n};function render(data){const root=document.getElementById('view');root.replaceChildren();const cards=el('div',{className:'cards'});if(data&&typeof data==='object')Object.entries(data).slice(0,16).forEach(([key,value])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:typeof value==='object'?JSON.stringify(value):value}));cards.append(card)});else cards.append(el('div',{className:'card',text:data}));root.append(cards)}function refresh(){try{const data=typeof getMobileData==='function'?getMobileData():{error:'Mobile export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('notify').addEventListener('click',()=>{if(window.HackhubSDK&&HackhubSDK.Phone)HackhubSDK.Phone.alert({title:'HackPay',message:'Security state refreshed.'})});document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
+</script></body></html>
 `;
 
 // src/applications/phone-apps.ts

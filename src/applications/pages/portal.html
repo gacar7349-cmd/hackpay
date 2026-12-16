@@ -1,42 +1,14 @@
 <!doctype html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <style>
-    :root { color-scheme: dark; font-family: Inter, Arial, sans-serif; background: #10131d; color: #eef2ff; }
-    body { margin: 0; padding: 28px; background: linear-gradient(135deg, #12182a, #17132a); min-height: 100vh; }
-    header { border-bottom: 1px solid #3e4b70; margin-bottom: 18px; padding-bottom: 14px; }
-    h1 { margin: 0 0 6px; font-size: 24px; } p { color: #aeb9d8; }
-    button { background: #5268d8; color: white; border: 0; border-radius: 6px; padding: 9px 13px; margin-right: 8px; cursor: pointer; }
-    button.secondary { background: #27314c; } button:hover { filter: brightness(1.15); }
-    pre { white-space: pre-wrap; background: #0a0d16; border: 1px solid #303b5e; border-radius: 8px; padding: 14px; overflow: auto; }
-    .badge { display: inline-block; color: #9ff0c0; background: #163d30; border-radius: 999px; padding: 3px 9px; font-size: 12px; }
-  </style>
-</head>
-<body>
-  <header><span class="badge">HACKPAY CORPORATE</span><h1>Enterprise Portal</h1><p>Shared offline runtime • creator-online contract</p></header>
-  <label>Admin key (admin portal only): <input id="access" type="password" placeholder="optional" /></label>
-  <button onclick="refreshPortal()">Refresh data</button>
-  <button class="secondary" onclick="rotateKey()">Rotate merchant key</button>
-  <button class="secondary" onclick="submitTicket()">Create support ticket</button>
-  <button class="secondary" onclick="clearPortal()">Clear view</button>
-  <pre id="output">Loading…</pre>
-  <script>
-    function show(value) { document.getElementById('output').textContent = JSON.stringify(value, null, 2); }
-    function refreshPortal() {
-      try { show(typeof getPortalData === 'function' ? getPortalData(document.getElementById('access').value) : { error: 'Portal export unavailable' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function rotateKey() {
-      try { show(typeof rotateMerchantKey === 'function' ? rotateMerchantKey() : { error: 'Key rotation is only available in the merchant portal' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function submitTicket() {
-      try { show(typeof window.createTicket === 'function' ? window.createTicket() : { error: 'Ticket creation is only available in the support portal' }); }
-      catch (error) { show({ error: String(error) }); }
-    }
-    function clearPortal() { document.getElementById('output').textContent = ''; }
-    refreshPortal();
-  </script>
-</body>
-</html>
+<html><head><meta charset="utf-8"><style>
+:root{color-scheme:dark;font:14px Inter,Arial,sans-serif;background:#0d1424;color:#edf2ff}body{margin:0;padding:24px;background:linear-gradient(135deg,#101a2d,#1b1630);min-height:100vh}header{border-bottom:1px solid #3c4d72;padding-bottom:14px;margin-bottom:16px}.brand{color:#8fe0c0;font-size:12px;letter-spacing:.12em}.title{font-size:25px;margin:6px 0}.subtitle{color:#aab8d6}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button{background:#5268d8;color:#fff;border:0;border-radius:6px;padding:9px 13px;cursor:pointer}button.secondary{background:#263451}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.metric,.panel{background:#17243d;border:1px solid #304369;border-radius:9px;padding:12px}.metric small{display:block;color:#9eafd0;text-transform:uppercase;font-size:11px}.metric strong{display:block;font-size:22px;margin-top:5px}.panel{margin-top:12px}.panel h2{margin:0 0 9px;color:#cbd6ff;font-size:16px}.list{display:grid;gap:7px}.row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #293a5d;padding:7px 0}.row:last-child{border-bottom:0}.key{color:#9eafd0}.value{text-align:right;overflow-wrap:anywhere}.raw{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px;max-height:45vh;overflow:auto}input{background:#0b1220;border:1px solid #405277;color:#fff;border-radius:5px;padding:8px}
+</style></head>
+<body><header><div class="brand">HACKPAY / ENTERPRISE FINANCE</div><div class="title" id="title">Corporate Portal</div><div class="subtitle">Operational data from the local HackPay runtime.</div></header><div class="toolbar"><input id="access" type="password" placeholder="Admin key, if required"><button id="refresh">Refresh</button><button id="rotate" class="secondary">Rotate merchant key</button><button id="ticket" class="secondary">Create support ticket</button><button id="rawToggle" class="secondary">Developer JSON</button></div><main id="content">Loading…</main><pre id="raw" class="raw"></pre>
+<script>
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};
+const show=(v)=>v===null||v===undefined?'—':typeof v==='object'?JSON.stringify(v):String(v);
+function render(data){const root=document.getElementById('content');root.replaceChildren();if(!data||typeof data!=='object'){root.textContent=show(data);return}const entries=Object.entries(data);const summary=el('div',{className:'summary'});entries.filter(([,v])=>typeof v!=='object').slice(0,6).forEach(([key,value])=>{const metric=el('div',{className:'metric'});metric.append(el('small',{text:key}),el('strong',{text:show(value)}));summary.append(metric)});root.append(summary);entries.filter(([,v])=>Array.isArray(v)||typeof v==='object').slice(0,8).forEach(([key,value])=>{const panel=el('section',{className:'panel'});panel.append(el('h2',{text:key}));const list=el('div',{className:'list'});if(Array.isArray(value)){value.slice(0,20).forEach((item,index)=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:`${index+1}`}),el('span',{className:'value',text:show(item)}));list.append(row)})}else Object.entries(value||{}).slice(0,20).forEach(([child,val])=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:child}),el('span',{className:'value',text:show(val)}));list.append(row)});panel.append(list);root.append(panel)})}
+function refresh(){try{const data=typeof getPortalData==='function'?getPortalData(document.getElementById('access').value):{error:'Portal export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}
+function rotate(){try{const data=typeof rotateMerchantKey==='function'?rotateMerchantKey():{error:'Key rotation is only available in the merchant portal'};render(data)}catch(error){render({error:String(error)})}}
+function ticket(){try{const data=typeof createTicket==='function'?createTicket():{error:'Ticket creation is only available in the support portal'};render(data)}catch(error){render({error:String(error)})}}
+document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('rotate').addEventListener('click',rotate);document.getElementById('ticket').addEventListener('click',ticket);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
+</script></body></html>

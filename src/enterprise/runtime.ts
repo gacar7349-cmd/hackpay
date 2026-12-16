@@ -30,6 +30,10 @@ import { LiquidityService } from "../economy/liquidity.js";
 import { EconomicImpactService } from "../economy/economic-events.js";
 import { BountyPlatform } from "../economy/bounty-platform.js";
 import { IntegrationModeController } from "../online/authoritative-contract.js";
+import {
+  ExpertScenarioService,
+  type ExpertScenarioId,
+} from "../gameplay/expert-scenarios.js";
 
 export interface EnterpriseRuntimeOptions {
   backend: OfflineBackend;
@@ -65,6 +69,7 @@ export class EnterpriseRuntime {
   readonly bounties: BountyPlatform;
   readonly jobHandlers: PlayerJobHandlerRegistry;
   readonly integrationMode: IntegrationModeController;
+  readonly expertScenarios: ExpertScenarioService;
   private readonly now: () => number;
   private readonly adminKey: string;
   private readonly stateStore?: StateStore;
@@ -74,6 +79,10 @@ export class EnterpriseRuntime {
     this.now = options.now ?? (() => Date.now());
     this.adminKey = options.adminKey ?? "hackpay-local-admin";
     this.integrationMode = new IntegrationModeController();
+    this.expertScenarios = new ExpertScenarioService(
+      this.now,
+      options.stateStore,
+    );
     this.stateStore = options.stateStore;
     this.registry = new EnterpriseRegistry(this.now);
     this.tickets = new SupportTicketService(this.now);
@@ -235,6 +244,11 @@ export class EnterpriseRuntime {
         "POST /v1/payments/{id}/confirm",
         "POST /v1/payments/{id}/capture",
         "POST /v1/payments/{id}/refund",
+        "GET /v1/player/scenarios",
+        "POST /v1/player/scenarios",
+        "POST /v1/player/scenarios/{id}/observe",
+        "POST /v1/player/scenarios/{id}/analyze",
+        "POST /v1/player/scenarios/{id}/complete",
         "GET /v1/admin/economy",
         "GET /v1/admin/settlements",
       ],
@@ -320,8 +334,24 @@ export class EnterpriseRuntime {
     };
   }
 
-  getIdentityPortal() {
+  getIdentityPortal(adminKey?: string) {
+    const authorized = adminKey === this.adminKey;
+    if (!authorized) {
+      return {
+        access: "restricted",
+        message: "Administrative identity details require authorized access.",
+        identities: this.options.security.identities.list().map((identity) => ({
+          identityId: identity.identityId,
+          kind: identity.kind,
+          displayName: identity.displayName,
+          zone: identity.zone,
+        })),
+        sessions: [],
+        policies: [],
+      };
+    }
     return {
+      access: "authorized",
       identities: this.options.security.identities.list(),
       sessions: this.options.security.identities
         .listSessions()
@@ -492,7 +522,57 @@ export class EnterpriseRuntime {
         bounties: this.bounties.listBounties(),
         reports: this.bounties.listReports(),
       },
+      expertScenarios: {
+        definitions: this.expertScenarios.definitions(),
+        instances: this.expertScenarios.list(),
+      },
     };
+  }
+
+  startExpertScenario(input: {
+    scenarioId: ExpertScenarioId;
+    playerIdentityId: string;
+    operationId: string;
+  }) {
+    this.capabilities.require(input.playerIdentityId, "operations:create");
+    const operation = this.operations
+      .list()
+      .find((candidate) => candidate.operationId === input.operationId);
+    if (!operation || operation.playerIdentityId !== input.playerIdentityId)
+      throw new Error("Operation is not owned by the player");
+    return this.expertScenarios.start(input);
+  }
+
+  observeExpertScenario(
+    instanceId: string,
+    playerIdentityId: string,
+    evidenceId: string,
+  ) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "events:read");
+    return this.expertScenarios.observe(instanceId, evidenceId);
+  }
+
+  analyzeExpertScenario(
+    instanceId: string,
+    playerIdentityId: string,
+    findingId: string,
+  ) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "events:read");
+    return this.expertScenarios.analyze(instanceId, findingId);
+  }
+
+  completeExpertScenario(instanceId: string, playerIdentityId: string) {
+    const instance = this.expertScenarios.get(instanceId);
+    if (!instance || instance.playerIdentityId !== playerIdentityId)
+      throw new Error("Scenario is not owned by the player");
+    this.capabilities.require(playerIdentityId, "operations:create");
+    return this.expertScenarios.complete(instanceId);
   }
 
   runDailyOperations() {

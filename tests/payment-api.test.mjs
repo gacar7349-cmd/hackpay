@@ -52,6 +52,7 @@ import {
 import { EventInbox } from "../dist-test/online/event-contract.js";
 import { SchedulerOwnershipService } from "../dist-test/online/scheduler-ownership.js";
 import { VersionedWorldState } from "../dist-test/online/world-state.js";
+import { ExpertScenarioService } from "../dist-test/gameplay/expert-scenarios.js";
 
 const ENTERPRISE_SERVICES = [
   {
@@ -1927,5 +1928,42 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     jobs.list().find((candidate) => candidate.jobId === unsupported.jobId)
       .state,
     "failed",
+  );
+});
+
+test("expert scenarios require evidence, persist progress and expose five playable paths", () => {
+  let now = 1_700_000_000_000;
+  const store = new MemoryStateStore();
+  const scenarios = new ExpertScenarioService(() => now, store);
+  assert.equal(scenarios.definitions().length, 5);
+  const instance = scenarios.start({
+    scenarioId: "financial-reconciliation",
+    playerIdentityId: "player-demo",
+    operationId: "op-reconciliation",
+  });
+  assert.throws(
+    () => scenarios.analyze(instance.instanceId, "ledger-balanced"),
+    /evidence is incomplete/,
+  );
+  scenarios.observe(instance.instanceId, "payment-reference");
+  scenarios.observe(instance.instanceId, "ledger-postings");
+  scenarios.analyze(instance.instanceId, "ledger-balanced");
+  assert.throws(
+    () => scenarios.complete(instance.instanceId),
+    /findings are incomplete/,
+  );
+  scenarios.observe(instance.instanceId, "batch-state");
+  scenarios.analyze(instance.instanceId, "batch-reconciled");
+  const completed = scenarios.complete(instance.instanceId);
+  assert.equal(completed.state, "completed");
+  assert.equal(completed.consequences.length, 2);
+  now += 1;
+  const restored = new ExpertScenarioService(() => now, store);
+  assert.equal(restored.get(instance.instanceId).state, "completed");
+  assert.equal(
+    restored
+      .definitions()
+      .some((definition) => definition.scenarioId === "enterprise-incident"),
+    true,
   );
 });

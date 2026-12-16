@@ -30,7 +30,7 @@ https://docs.hotbunny.dev/hackhub/.
 | Multiplayer ledger   | No authoritative creator backend in the Content SDK                                           | `CreatorOnlineBackend` defines an adapter contract                          | Not implemented and must not be presented as working multiplayer support          |
 | Online World systems | Game features such as heat, police, IDS, crews and PvP                                        | No direct calls currently made                                              | Native availability for community mods must be confirmed per API/event            |
 | Websites             | `Website`, `RegisterWebsite`, `WebsitePageDefinition`, HTML assets and exports                | Eight HackPay corporate sites                                               | Native in-game WebView; not an external internet server                           |
-| Desktop applications | `App`, `RegisterApp`, `DefaultSize`, `Store`/`Unlocked`                                       | Sentinel, Network Manager, Finance, Forensics, Admin and Service Desk       | Native app registration; data is supplied by the local enterprise runtime         |
+| Desktop applications | `App`, `RegisterApp`, `DefaultSize`, `Store`/`Unlocked`                                       | Sentinel, Network Manager, Finance, Identity Manager, Forensics, Admin and Service Desk | Native app registration; data is supplied by the local enterprise runtime         |
 | Phone applications   | `PhoneApp`, `RegisterPhoneApp` and mobile WebView                                             | Wallet, Authenticator and Security Mobile                                   | Native phone app registration; financial writes remain server-controlled          |
 | Desktop widgets      | `Desktop.addWidget`                                                                           | Reserved for a future compact status widget                                 | Officially typed but not required by Phase 4                                      |
 
@@ -90,3 +90,12 @@ server-side player identity provider or community-mod multiplayer transport.
 Phase 7 therefore adds contracts under `src/online/` and keeps
 `CREATOR_AUTHORITATIVE` disabled until a creator provider negotiates the
 required capabilities.
+
+## Phase 8 status
+
+Phase 8 does not add a new native SDK claim. The five expert scenarios,
+reward-budget accounting, enterprise applications and local lifecycle/load
+drivers are mod-owned functionality. They use the existing typed `Website`,
+`App`, `PhoneApp`, `Http`, `Network`, `Events`, `Scheduler` and `SaveStorage`
+surfaces where applicable. Native rendering, packet visibility and save/reload
+remain `NOT RUN` until manually verified in the target HackHub installation.

@@ -9,6 +9,8 @@
     "format": "prettier --write \"src/**/*.{ts,d.ts}\" \"tests/**/*.mjs\" \"scripts/**/*.mjs\" \"*.{json,md}\"",
     "loadtest": "npm run build:core && node scripts/phase5-load.mjs",
     "loadtest:phase6": "npm run build:core && node scripts/phase6-load.mjs",
+    "loadtest:phase8": "npm run build:core && node scripts/phase8-load.mjs",
+    "lifecycle:phase8": "npm run build:core && node scripts/phase8-lifecycle.mjs",
     "test": "npm run build:core && node --test tests/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

@@ -7,6 +7,7 @@ import type { SecurityControlPlane } from "../security/control-plane.js";
 import type { PlayerDeveloperApi } from "../player-tools/developer-api.js";
 import type { EnterpriseRuntime } from "../enterprise/runtime.js";
 import { PlayerCapabilityError } from "../player-tools/permissions.js";
+import { Random } from "./random.js";
 
 export class HackPayApi {
   constructor(
@@ -89,6 +90,52 @@ export class HackPayApi {
           ),
         });
         return { status: 201, body: { success: true, operation } };
+      }
+
+      if (path === "/v1/player/scenarios" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        const enterprise = this.requireEnterprise();
+        return this.ok({
+          success: true,
+          definitions: enterprise.expertScenarios.definitions(),
+          instances: enterprise.expertScenarios.list(playerId),
+        });
+      }
+
+      if (path === "/v1/player/scenarios" && request.method === "POST") {
+        const playerId = this.requirePlayerIdentity(request);
+        const scenario = this.requireEnterprise().startExpertScenario({
+          scenarioId: stringField(body, "scenario_id") as never,
+          playerIdentityId: playerId,
+          operationId: stringField(body, "operation_id"),
+        });
+        return { status: 201, body: { success: true, scenario } };
+      }
+
+      const scenarioAction = match(
+        path,
+        /^\/v1\/player\/scenarios\/([^/]+)\/(observe|analyze|complete)$/,
+      );
+      if (request.method === "POST" && scenarioAction) {
+        const playerId = this.requirePlayerIdentity(request);
+        const enterprise = this.requireEnterprise();
+        const instanceId = scenarioAction[0];
+        const action = scenarioAction[1];
+        const scenario =
+          action === "observe"
+            ? enterprise.observeExpertScenario(
+                instanceId,
+                playerId,
+                stringField(body, "evidence_id"),
+              )
+            : action === "analyze"
+              ? enterprise.analyzeExpertScenario(
+                  instanceId,
+                  playerId,
+                  stringField(body, "finding_id"),
+                )
+              : enterprise.completeExpertScenario(instanceId, playerId);
+        return this.ok({ success: true, scenario });
       }
 
       if (path === "/v1/player/jobs" && request.method === "GET") {
@@ -609,7 +656,7 @@ export class HackPayApi {
     payload: Record<string, unknown>,
   ): Promise<void> {
     if (!this.mesh) return;
-    const correlationId = `corr_${Math.random().toString(36).slice(2, 14)}`;
+    const correlationId = `corr_${Random.id(10)}`;
     try {
       for (const target of targets) {
         await this.mesh.request({
@@ -749,10 +796,7 @@ function objectField(
 }
 
 function requestId(request: ApiRequest): string {
-  return (
-    header(request, "x-request-id") ??
-    `req_${Math.random().toString(36).slice(2, 14)}`
-  );
+  return header(request, "x-request-id") ?? `req_${Random.id(10)}`;
 }
 
 function header(request: ApiRequest, name: string): string | undefined {

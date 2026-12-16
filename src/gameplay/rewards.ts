@@ -40,6 +40,7 @@ export class GameplayRewardLedger {
   private readonly rewards = new Map<string, GameplayReward>();
   private readonly budgets = new Map<string, RewardBudget>();
   private readonly claimKeys = new Map<string, string>();
+  private readonly economicClaims = new Map<string, string>();
 
   constructor(
     private readonly now: () => number = () => Date.now(),
@@ -67,6 +68,8 @@ export class GameplayRewardLedger {
         this.rewards.set(reward.rewardId, { ...reward });
       if (reward.rewardId && reward.operationId)
         this.claimKeys.set(this.claimKey(reward), reward.rewardId);
+      if (reward.rewardId && reward.operationId)
+        this.economicClaims.set(this.economicKey(reward), reward.rewardId);
     }
     for (const budget of embeddedBudgets)
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
@@ -115,6 +118,13 @@ export class GameplayRewardLedger {
       `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
     const existingId = this.claimKeys.get(claimKey);
     const existing = existingId ? this.rewards.get(existingId) : undefined;
+    const economicKey = `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}:${input.budgetId ?? input.budget}`;
+    const semanticId = this.economicClaims.get(economicKey);
+    const semanticExisting = semanticId
+      ? this.rewards.get(semanticId)
+      : undefined;
+    if (semanticExisting && !existing)
+      throw new Error("Reward economic claim already settled");
     if (existing) {
       const requestedBudgetId = input.budgetId ?? input.budget;
       if (
@@ -176,6 +186,7 @@ export class GameplayRewardLedger {
     budget.claimed += input.amount;
     this.rewards.set(reward.rewardId, reward);
     this.claimKeys.set(claimKey, reward.rewardId);
+    this.economicClaims.set(economicKey, reward.rewardId);
     this.persist();
     return { ...reward };
   }
@@ -225,6 +236,10 @@ export class GameplayRewardLedger {
       reward.idempotencyKey ??
       `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`
     );
+  }
+
+  private economicKey(reward: GameplayReward): string {
+    return `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? ""}:${reward.budgetId ?? reward.budget}`;
   }
 
   private persist(): void {

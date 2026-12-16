@@ -17,6 +17,12 @@ export class HackPaySentinel extends HackPayDesktopApp {
   Exports = {
     getAppData: () => getEnterpriseRuntime().getSentinelData(),
     runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
+    getAppProfile: () => ({
+      title: "HackPay Sentinel",
+      subtitle: "Security operations, incidents and evidence correlation",
+      sections: ["status", "events", "alerts", "incidents", "query"],
+      actionLabel: "Run authorized daily checks",
+    }),
   };
 }
 
@@ -26,6 +32,11 @@ export class HackPayNetworkManager extends HackPayDesktopApp {
   Title = "HackPay Network Manager";
   Exports = {
     getAppData: () => getEnterpriseRuntime().getNetworkManagerData(),
+    getAppProfile: () => ({
+      title: "HackPay Network Manager",
+      subtitle: "Service topology, zones, dependencies and capacity",
+      sections: ["services", "topology", "exchanges", "policies", "firewall"],
+    }),
   };
 }
 
@@ -35,6 +46,26 @@ export class HackPayFinancialOperations extends HackPayDesktopApp {
   Title = "HackPay Financial Operations";
   Exports = {
     getAppData: () => getEnterpriseRuntime().getFinancialOperationsData(),
+    getAppProfile: () => ({
+      title: "HackPay Financial Operations",
+      subtitle: "Ledger, treasury, liquidity, budgets and settlements",
+      sections: ["payments", "ledger", "treasury", "budgets", "settlements"],
+    }),
+  };
+}
+
+@RegisterApp
+export class HackPayIdentityManager extends HackPayDesktopApp {
+  AppName = "HackPay Identity Manager";
+  Title = "HackPay Identity Manager";
+  Exports = {
+    getAppData: () =>
+      getEnterpriseRuntime().getIdentityPortal("hackpay-local-admin"),
+    getAppProfile: () => ({
+      title: "HackPay Identity Manager",
+      subtitle: "Authorized identities, sessions, policies and key versions",
+      sections: ["identities", "sessions", "policies"],
+    }),
   };
 }
 
@@ -42,7 +73,14 @@ export class HackPayFinancialOperations extends HackPayDesktopApp {
 export class HackPayForensics extends HackPayDesktopApp {
   AppName = "HackPay Forensics";
   Title = "HackPay Forensics";
-  Exports = { getAppData: () => getEnterpriseRuntime().getForensicsData() };
+  Exports = {
+    getAppData: () => getEnterpriseRuntime().getForensicsData(),
+    getAppProfile: () => ({
+      title: "HackPay Forensics Workbench",
+      subtitle: "Evidence integrity, event timelines and investigation cases",
+      sections: ["cases", "events", "incidents", "eventQuery"],
+    }),
+  };
 }
 
 @RegisterApp
@@ -52,6 +90,18 @@ export class HackPayAdministration extends HackPayDesktopApp {
   Exports = {
     getAppData: () => getEnterpriseRuntime().getAdminPortal(),
     runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
+    getAppProfile: () => ({
+      title: "HackPay Enterprise Control",
+      subtitle: "Company state, budgets, maintenance and integration mode",
+      sections: [
+        "services",
+        "employees",
+        "maintenance",
+        "economy",
+        "integration",
+      ],
+      actionLabel: "Run authorized enterprise checks",
+    }),
   };
 }
 
@@ -59,5 +109,12 @@ export class HackPayAdministration extends HackPayDesktopApp {
 export class HackPayServiceDesk extends HackPayDesktopApp {
   AppName = "HackPay Service Desk";
   Title = "HackPay Service Desk";
-  Exports = { getAppData: () => getEnterpriseRuntime().getSupportPortal() };
+  Exports = {
+    getAppData: () => getEnterpriseRuntime().getSupportPortal(),
+    getAppProfile: () => ({
+      title: "HackPay Service Desk",
+      subtitle: "Support tickets, ownership and operational follow-up",
+      sections: ["tickets", "employees"],
+    }),
+  };
 }

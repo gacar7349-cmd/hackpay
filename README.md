@@ -40,7 +40,7 @@ the game reports a firewall for the target IP. IDS, IPS, SIEM, forensics and
 incident response remain local mod simulation until the creator exposes an
 authoritative security API.
 
-Phase 4 adds an enterprise application ecosystem. Eight in-game websites, six
+Phase 4 adds an enterprise application ecosystem. Eight in-game websites, seven
 desktop apps and three phone apps read the shared `EnterpriseRuntime`, which
 also models synthetic employees, service operations, support tickets,
 maintenance windows, bounded cyber operations and an isolated payment sandbox.
@@ -174,6 +174,33 @@ The extension layer is prepared for the planned HackHub scenarios:
 
 These are simulated HackHub gameplay mechanics. They do not perform attacks
 against real external systems.
+
+## Phase 8 status
+
+Phase 8 adds five stateful expert scenarios, semantic reward-claim idempotency,
+strict reward-budget validation, a professional structured application
+renderer, an Identity Manager desktop application, and reproducible controlled
+time and asynchronous local load scripts. Scenario evidence is synthetic and
+isolated; it never authorizes access to real systems or changes an authoritative
+online ledger.
+
+The supported local commands are:
+
+```bash
+npm test
+npm run typecheck
+npm run build
+npm run lifecycle:phase8
+npm run loadtest:phase8
+```
+
+The load scripts measure local code only. They are not an in-game test and not
+proof of multiplayer scalability. Native validation remains a manual test in
+the installed HackHub version; see [`docs/ingame-testing.md`](docs/ingame-testing.md).
+
+Release, installation, player and developer documentation is collected in
+[`INSTALLATION.md`](INSTALLATION.md), [`PLAYER-GUIDE.md`](PLAYER-GUIDE.md),
+[`DEVELOPER-GUIDE.md`](DEVELOPER-GUIDE.md) and [`KNOWN-ISSUES.md`](KNOWN-ISSUES.md).
 
 ## API examples
 

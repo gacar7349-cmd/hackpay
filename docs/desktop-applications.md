@@ -1,6 +1,6 @@
 # Desktop applications
 
-HackPay provides six SDK `App` registrations:
+HackPay provides seven SDK `App` registrations:
 
 - HackPay Sentinel: security events, alerts and incidents.
 - HackPay Network Manager: service topology, exchanges and firewall state.
@@ -8,6 +8,7 @@ HackPay provides six SDK `App` registrations:
 - HackPay Forensics: cases, evidence events and incident history.
 - HackPay Administration: service, employee, maintenance and security status.
 - HackPay Service Desk: support tickets and employee assignment.
+- HackPay Identity Manager: authorized identities, sessions and policies.
 
 All apps use the SDK `App` base class and a shared HTML WebView. They read the
 same `EnterpriseRuntime` as the websites. The app classes are presentation

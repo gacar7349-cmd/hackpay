@@ -35,3 +35,26 @@ Capture stoppen und Quelle, Ziel, Zeit, Protokoll und Korrelations-ID notieren.
 Die Mod meldet keine native Sichtbarkeit als bestanden, solange dieser Test in
 der Ziel-Spielversion nicht manuell beobachtet wurde. Native IDS-, Police-,
 Heat- und Multiplayer-Zustände bleiben Creator-seitige Integrationspunkte.
+
+## Phase-8-Szenarien
+
+Die folgenden Prüfungen sind als manuelle Ingame-Validierung auszuführen; sie
+sind im lokalen Node-Test nicht enthalten und daher bis zur Durchführung
+`NOT RUN`:
+
+1. Öffne Developer Portal und die Operations-/Administration-Ansicht.
+2. Starte eine virtuelle Operation für `player-demo`.
+3. Starte Instanzen von Payment Infrastructure Investigation, Financial
+   Reconciliation und Long-Term Monitoring.
+4. Sammle die im Szenario genannten Evidence-IDs aus den zugänglichen
+   Runtime-Ansichten und prüfe, dass ein unvollständiges Finding abgewiesen
+   wird.
+5. Speichere, lade den Spielstand neu und prüfe `stateVersion`, Evidenz und
+   Findings.
+6. Wiederhole die Prüfung für Enterprise Security Research und Enterprise
+   Incident mit autorisierten Rollen.
+
+Erwartet werden nachvollziehbare Statuswechsel, keine automatische Belohnung
+durch einen einzelnen Terminalbefehl und keine Änderung des autoritativen
+Spielerledgers. Screenshots oder Erfolgswerte dürfen erst nach tatsächlicher
+Durchführung eingetragen werden.
