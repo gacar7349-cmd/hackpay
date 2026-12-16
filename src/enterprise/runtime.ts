@@ -1,5 +1,6 @@
 import type { OfflineBackend } from "../core/offline-backend.js";
 import type { PaymentService } from "../core/payment-service.js";
+import type { Merchant, Payment } from "../core/types.js";
 import type { ServiceDefinition, ServiceMesh } from "../core/service-mesh.js";
 import type { SecurityControlPlane } from "../security/control-plane.js";
 import { MaintenanceService } from "./maintenance.js";
@@ -225,6 +226,34 @@ export class EnterpriseRuntime {
       },
       serviceStatus: this.getPublicStatus(),
     };
+  }
+
+  registerMerchant(merchant: Merchant) {
+    return this.merchants.register(
+      merchant,
+      this.billingPeriods.ensureCurrent().periodId,
+    );
+  }
+
+  recordPaymentCapture(payment: Payment) {
+    if (payment.status !== "paid") return undefined;
+    this.registerMerchant(
+      this.options.payments.getMerchant(payment.merchantId) ?? {
+        merchantId: payment.merchantId,
+        name: "Unknown merchant",
+        settlementAccountId: payment.settlementAccountId ?? "",
+        apiKey: "",
+        createdAt: payment.createdAt,
+      },
+    );
+    const periodId = this.billingPeriods.ensureCurrent().periodId;
+    return this.settlements.createBatch(
+      payment.merchantId,
+      periodId,
+      this.options.payments
+        .getPayments()
+        .filter((candidate) => candidate.merchantId === payment.merchantId),
+    );
   }
 
   rotateMerchantKey(merchantId: string) {

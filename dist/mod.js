@@ -1255,6 +1255,29 @@ var HackPayApi = class {
           settlements: this.requireEnterprise().settlements.list()
         });
       }
+      const settlementAction = match(
+        path,
+        /^\/v1\/admin\/settlements\/([^/]+)\/process$/
+      );
+      if (request.method === "POST" && settlementAction) {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          settlement: this.requireEnterprise().settlements.process(
+            settlementAction[0]
+          )
+        });
+      }
+      if (request.method === "GET" && path === "/v1/admin/reconciliation") {
+        this.requireAdmin(request);
+        const enterprise = this.requireEnterprise();
+        return this.ok({
+          success: true,
+          reconciliation: enterprise.settlements.reconcile(
+            this.service.getPayments()
+          )
+        });
+      }
       if (request.method === "GET" && path === "/v1/monitor/events") {
         this.requireAdmin(request);
         return this.ok({
@@ -1446,6 +1469,7 @@ var HackPayApi = class {
           settlementAccountId: stringField(body, "settlement_account_id"),
           webhookUrl: stringField(body, "webhook_url", false)
         });
+        this.enterprise?.registerMerchant(merchant);
         return {
           status: 201,
           body: { success: true, merchant: publicMerchant(merchant) }
@@ -6096,6 +6120,30 @@ var EnterpriseRuntime = class {
       serviceStatus: this.getPublicStatus()
     };
   }
+  registerMerchant(merchant) {
+    return this.merchants.register(
+      merchant,
+      this.billingPeriods.ensureCurrent().periodId
+    );
+  }
+  recordPaymentCapture(payment) {
+    if (payment.status !== "paid") return void 0;
+    this.registerMerchant(
+      this.options.payments.getMerchant(payment.merchantId) ?? {
+        merchantId: payment.merchantId,
+        name: "Unknown merchant",
+        settlementAccountId: payment.settlementAccountId ?? "",
+        apiKey: "",
+        createdAt: payment.createdAt
+      }
+    );
+    const periodId = this.billingPeriods.ensureCurrent().periodId;
+    return this.settlements.createBatch(
+      payment.merchantId,
+      periodId,
+      this.options.payments.getPayments().filter((candidate) => candidate.merchantId === payment.merchantId)
+    );
+  }
   rotateMerchantKey(merchantId) {
     const merchant = this.options.payments.rotateMerchantApiKey(merchantId);
     return { merchantId: merchant.merchantId, apiKey: mask(merchant.apiKey) };
@@ -7230,6 +7278,7 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
         });
       }),
       extensions.on("payment.paid", ({ payment, merchant }) => {
+        if (payment) enterprise.recordPaymentCapture(payment);
         if (!payment || !merchant?.webhookUrl || !merchant.webhookSecret)
           return;
         void this.deliverWebhook(

@@ -1088,6 +1088,59 @@ test("enterprise portals share consistent masked merchant data", () => {
   );
 });
 
+test("new merchants receive contracts and paid payments create settlement batches", () => {
+  let now = 1_700_000_000_000;
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "player-demo",
+    iban: "HPPLAYER",
+    owner: "Player",
+    balance: 1000,
+  });
+  backend.createAccount({
+    accountId: "merchant-demo",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const payments = new PaymentService(backend, () => now);
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+  const runtime = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security: securitySetup(() => now),
+    serviceDefinitions: ENTERPRISE_SERVICES,
+    now: () => now,
+  });
+  const merchant = payments.registerMerchant({
+    name: "Settlement Shop",
+    settlementAccountId: "merchant-demo",
+  });
+  const contract = runtime.registerMerchant(merchant);
+  assert.equal(contract.merchantId, merchant.merchantId);
+
+  const pending = payments.createPayment({
+    merchantId: merchant.merchantId,
+    orderId: "settlement-order",
+    amount: 100,
+    description: "Settlement test",
+    idempotencyKey: "settlement-order",
+  });
+  payments.confirmPayment(pending.paymentId, "player-demo");
+  now += 1;
+  const paid = payments.capturePayment(pending.paymentId);
+  const batch = runtime.recordPaymentCapture(paid);
+
+  assert.equal(batch?.status, "open");
+  assert.equal(batch?.gross, 100);
+  assert.equal(batch?.paymentIds.length, 1);
+  assert.equal(runtime.settlements.list().length, 1);
+});
+
 test("payment sandbox quarantines anomalies without changing the ledger", () => {
   const backend = new OfflineBackend();
   backend.createAccount({

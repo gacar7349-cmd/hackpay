@@ -193,6 +193,31 @@ export class HackPayApi {
         });
       }
 
+      const settlementAction = match(
+        path,
+        /^\/v1\/admin\/settlements\/([^/]+)\/process$/,
+      );
+      if (request.method === "POST" && settlementAction) {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          settlement: this.requireEnterprise().settlements.process(
+            settlementAction[0],
+          ),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/reconciliation") {
+        this.requireAdmin(request);
+        const enterprise = this.requireEnterprise();
+        return this.ok({
+          success: true,
+          reconciliation: enterprise.settlements.reconcile(
+            this.service.getPayments(),
+          ),
+        });
+      }
+
       if (request.method === "GET" && path === "/v1/monitor/events") {
         this.requireAdmin(request);
         return this.ok({
@@ -404,6 +429,7 @@ export class HackPayApi {
           settlementAccountId: stringField(body, "settlement_account_id"),
           webhookUrl: stringField(body, "webhook_url", false),
         });
+        this.enterprise?.registerMerchant(merchant);
         return {
           status: 201,
           body: { success: true, merchant: publicMerchant(merchant) },

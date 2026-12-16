@@ -376,6 +376,7 @@ export default class HackPayMod extends Bootstrap {
         });
       }),
       extensions.on("payment.paid", ({ payment, merchant }) => {
+        if (payment) enterprise.recordPaymentCapture(payment);
         if (!payment || !merchant?.webhookUrl || !merchant.webhookSecret)
           return;
         void this.deliverWebhook(
