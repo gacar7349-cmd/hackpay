@@ -23,9 +23,9 @@ Umgebung: Node.js `v24.16.0`, Windows, 32 kooperative Worker, synthetische lokal
 
 ```text
 identities  elapsedMs  throughput/s  medianMs  p95Ms  p99Ms  errors  heapUsedMb  schedulerMs  persistenceMs  snapshotBytes
-100         17.944     5572.89       0.0222    0.2422 1.7134 0       6.50        1.0170       4.3713         190465
-1000        103.744    9639.13       0.0163    0.1366 0.3858 0       14.71       1.1171       40.5176        1527630
-10000       1042.786   9589.69       0.0217    0.1280 0.3223 0       138.08      1.3594       429.5169       13100745
+100         78.824     1268.66       0.0365    0.6729 4.1884 0       6.46        27.5497      13.4330        181419
+1000        185.197    5399.66       0.0288    0.2529 1.6580 0       16.87       4.7956       72.0327        1500431
+10000       1078.882   9268.85       0.0265    0.1661 0.3324 0       128.23      1.2725       415.5327       13073546
 ```
 
 Die neue Messung ist wegen des realistischeren Workloads nicht direkt mit der historischen Baseline vergleichbar. Alle Werte sind lokal synthetisch; native Ingame- und Multiplayer-Messungen bleiben `NOT RUN`.
