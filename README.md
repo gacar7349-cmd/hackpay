@@ -307,3 +307,10 @@ renderer. See [`docs/enterprise-economy.md`](docs/enterprise-economy.md),
 Run the retained Phase 5 benchmark with `npm run loadtest` and the mixed
 Phase 6 synthetic benchmark with `npm run loadtest:phase6`. Neither benchmark
 proves native multiplayer capacity.
+
+Phase 7 adds strict reward-budget validation, a stateful finance integration
+mock, asynchronous creator transport contracts, capability negotiation,
+authoritative identity/world-state/event contracts and scheduler ownership.
+The Creator Integration Package is in [`docs/creator/`](docs/creator/).
+The local mod remains `OFFLINE_LOCAL` by default; official creator-side
+multiplayer support is still required for shared authoritative state.

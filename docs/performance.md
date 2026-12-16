@@ -10,9 +10,9 @@ Umgebung: Node.js `v24.16.0`, Windows, sequenzielle lokale Node-Ausführung, syn
 
 ```text
 identities  elapsedMs  throughput/s  averageMs  medianMs  p95Ms  p99Ms  errors  heapUsedMb  persistenceMs
-100         5.514      18135.33      0.0448     0.0093    0.1695 1.4088 0       4.59        0.8124
-1000        41.119     24319.84      0.0383     0.0071    0.1707 0.7308 0       9.04        0.5511
-10000       367.227    27231.11      0.0355     0.0135    0.1303 0.2831 0       23.29       2.0863
+100         5.358      18664.03      0.0410     0.0119    0.1238 1.3755 0       4.56        0.1953
+1000        26.145     38248.38      0.0245     0.0047    0.1000 0.5310 0       8.25        0.2596
+10000       276.919    36111.68      0.0272     0.0108    0.0970 0.2152 0       24.85       1.1626
 ```
 
-Der Hot Path ist bewusst in-memory; ein separater Snapshot-Schritt misst JSON-Persistenz. Das Ergebnis ist ein lokaler Regressionstest und kein Nachweis für 10.000 gleichzeitig verbundene Spieler.
+Der Hot Path ist bewusst in-memory; ein separater Snapshot-Schritt misst JSON-Persistenz. `queueLength` und `schedulerMs` sind in diesem Test `N/A`, weil keine Queue und kein Scheduler ausgeführt werden. Das Ergebnis ist ein lokaler Regressionstest und kein Nachweis für 10.000 gleichzeitig verbundene Spieler.

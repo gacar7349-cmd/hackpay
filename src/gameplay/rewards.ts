@@ -1,5 +1,6 @@
 import type { StateStore } from "../persistence/state-store.js";
 import { CURRENT_STATE_SCHEMA } from "../persistence/migrations.js";
+import type { EnterpriseTreasury } from "../economy/treasury.js";
 
 export interface GameplayReward {
   rewardId: string;
@@ -30,6 +31,9 @@ export interface RewardBudget {
   allocated: number;
   reserved: number;
   claimed: number;
+  startsAt?: number;
+  endsAt?: number;
+  status?: "open" | "closed";
 }
 
 export class GameplayRewardLedger {
@@ -41,6 +45,7 @@ export class GameplayRewardLedger {
     private readonly now: () => number = () => Date.now(),
     private readonly store?: StateStore,
     private readonly key = "rewards",
+    private readonly treasury?: EnterpriseTreasury,
   ) {
     const raw = store?.get<unknown>(key);
     const budgetRaw = store?.get<RewardBudget[]>(`${key}-budgets`);
@@ -65,20 +70,37 @@ export class GameplayRewardLedger {
     }
     for (const budget of embeddedBudgets)
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
-        this.budgets.set(budget.budgetId, { ...budget });
+        this.budgets.set(budget.budgetId, normalizeBudget(budget, this.now()));
     for (const budget of budgetRaw ?? [])
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
-        this.budgets.set(budget.budgetId, { ...budget });
+        this.budgets.set(budget.budgetId, normalizeBudget(budget, this.now()));
   }
 
   registerBudget(
-    input: Omit<RewardBudget, "reserved" | "claimed">,
+    input: Omit<RewardBudget, "reserved" | "claimed" | "status">,
   ): RewardBudget {
     if (!Number.isSafeInteger(input.allocated) || input.allocated <= 0)
       throw new Error("Reward budget must be positive");
     const existing = this.budgets.get(input.budgetId);
     if (existing) return { ...existing };
-    const budget = { ...input, reserved: 0, claimed: 0 };
+    if (!input.periodId)
+      throw new Error("Reward budget requires a billing period");
+    const startsAt = input.startsAt ?? this.now();
+    const endsAt = input.endsAt ?? startsAt + 30 * 24 * 60 * 60 * 1000;
+    if (
+      !Number.isSafeInteger(startsAt) ||
+      !Number.isSafeInteger(endsAt) ||
+      endsAt <= startsAt
+    )
+      throw new Error("Reward budget period is invalid");
+    const budget = {
+      ...input,
+      startsAt,
+      endsAt,
+      status: "open" as const,
+      reserved: 0,
+      claimed: 0,
+    };
     this.budgets.set(input.budgetId, budget);
     this.persist();
     return { ...budget };
@@ -86,15 +108,35 @@ export class GameplayRewardLedger {
 
   claim(input: Omit<GameplayReward, "rewardId" | "claimedAt">): GameplayReward {
     const rewardType = input.rewardType ?? "one_time";
-    const periodId = input.periodId ?? "lifetime";
-    const claimKey = `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
+    const periodId = input.periodId;
+    if (!periodId) throw new Error("Reward claim requires a billing period");
+    const claimKey =
+      input.idempotencyKey ??
+      `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
     const existingId = this.claimKeys.get(claimKey);
     const existing = existingId ? this.rewards.get(existingId) : undefined;
-    if (existing) return { ...existing };
+    if (existing) {
+      const requestedBudgetId = input.budgetId ?? input.budget;
+      if (
+        existing.amount !== input.amount ||
+        existing.budgetId !== requestedBudgetId ||
+        existing.basis !== input.basis
+      )
+        throw new Error("Reward idempotency conflict");
+      return { ...existing };
+    }
     const budgetId = input.budgetId ?? input.budget;
-    if (!this.budgets.has(budgetId))
-      this.registerBudget({ budgetId, periodId, allocated: 1_000_000 });
-    const budget = this.budgets.get(budgetId)!;
+    const budget = this.budgets.get(budgetId);
+    if (!budget) throw new Error(`Unknown reward budget: ${budgetId}`);
+    if (budget.periodId !== periodId)
+      throw new Error("Reward budget period mismatch");
+    if (
+      budget.status === "closed" ||
+      (budget.endsAt !== undefined && this.now() >= budget.endsAt)
+    )
+      throw new Error("Reward budget has expired");
+    if (budget.startsAt !== undefined && this.now() < budget.startsAt)
+      throw new Error("Reward budget is not active");
     if (
       !Number.isSafeInteger(input.amount) ||
       input.amount <= 0 ||
@@ -108,8 +150,29 @@ export class GameplayRewardLedger {
       budgetId,
       validationStatus: "validated",
       bookingReference: `reward:${input.operationId}:${rewardType}:${periodId}`,
-      idempotencyKey: `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`,
+      idempotencyKey: claimKey,
     });
+    if (this.treasury) {
+      const treasuryReference = `reward:${claimKey}`;
+      this.treasury.reserve(
+        "treasury.operating_cash",
+        input.amount,
+        treasuryReference,
+      );
+      try {
+        this.treasury.post({
+          reference: treasuryReference,
+          description: "Gameplay reward funding",
+          debitAccountId: "treasury.gameplay_reward_reserves",
+          creditAccountId: "treasury.operating_cash",
+          amount: input.amount,
+          periodId,
+          sourceEventId: reward.bookingReference,
+        });
+      } finally {
+        this.treasury.release(treasuryReference);
+      }
+    }
     budget.claimed += input.amount;
     this.rewards.set(reward.rewardId, reward);
     this.claimKeys.set(claimKey, reward.rewardId);
@@ -136,6 +199,11 @@ export class GameplayRewardLedger {
     return [...this.budgets.values()].map((budget) => ({ ...budget }));
   }
 
+  getBudget(budgetId: string): RewardBudget | undefined {
+    const budget = this.budgets.get(budgetId);
+    return budget ? { ...budget } : undefined;
+  }
+
   list(): GameplayReward[] {
     return [...this.rewards.values()].map((reward) => ({ ...reward }));
   }
@@ -153,7 +221,10 @@ export class GameplayRewardLedger {
   }
 
   private claimKey(reward: GameplayReward): string {
-    return `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`;
+    return (
+      reward.idempotencyKey ??
+      `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`
+    );
   }
 
   private persist(): void {
@@ -164,4 +235,14 @@ export class GameplayRewardLedger {
     });
     this.store?.set(`${this.key}-budgets`, this.listBudgets());
   }
+}
+
+function normalizeBudget(budget: RewardBudget, now: number): RewardBudget {
+  const startsAt = budget.startsAt ?? now;
+  return {
+    ...budget,
+    startsAt,
+    endsAt: budget.endsAt ?? startsAt + 30 * 24 * 60 * 60 * 1000,
+    status: budget.status ?? "open",
+  };
 }

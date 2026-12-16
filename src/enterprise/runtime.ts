@@ -29,6 +29,7 @@ import { SettlementEngine } from "../economy/settlement.js";
 import { LiquidityService } from "../economy/liquidity.js";
 import { EconomicImpactService } from "../economy/economic-events.js";
 import { BountyPlatform } from "../economy/bounty-platform.js";
+import { IntegrationModeController } from "../online/authoritative-contract.js";
 
 export interface EnterpriseRuntimeOptions {
   backend: OfflineBackend;
@@ -63,6 +64,7 @@ export class EnterpriseRuntime {
   readonly economicImpacts: EconomicImpactService;
   readonly bounties: BountyPlatform;
   readonly jobHandlers: PlayerJobHandlerRegistry;
+  readonly integrationMode: IntegrationModeController;
   private readonly now: () => number;
   private readonly adminKey: string;
   private readonly stateStore?: StateStore;
@@ -71,6 +73,7 @@ export class EnterpriseRuntime {
   constructor(private readonly options: EnterpriseRuntimeOptions) {
     this.now = options.now ?? (() => Date.now());
     this.adminKey = options.adminKey ?? "hackpay-local-admin";
+    this.integrationMode = new IntegrationModeController();
     this.stateStore = options.stateStore;
     this.registry = new EnterpriseRegistry(this.now);
     this.tickets = new SupportTicketService(this.now);
@@ -86,7 +89,6 @@ export class EnterpriseRuntime {
     this.jobHandlers.registerBuiltIns();
     this.jobScheduler = new PlayerJobScheduler(this.jobs, this.jobHandlers);
     this.assets = new VirtualAssetRegistry(this.now);
-    this.rewards = new GameplayRewardLedger(this.now, options.stateStore);
     this.billingPeriods = new BillingPeriodService(
       this.now,
       options.stateStore,
@@ -97,6 +99,12 @@ export class EnterpriseRuntime {
       100000,
       "enterprise:phase6:opening-capital",
       period.periodId,
+    );
+    this.rewards = new GameplayRewardLedger(
+      this.now,
+      options.stateStore,
+      "rewards",
+      this.treasury,
     );
     this.budgets = new BudgetService(this.now, options.stateStore);
     const departmentBudgets: Array<[BudgetDepartment, number]> = [
@@ -382,6 +390,10 @@ export class EnterpriseRuntime {
       bounties: {
         bounties: this.bounties.listBounties(),
         reports: this.bounties.listReports(),
+      },
+      integration: {
+        mode: this.integrationMode.getMode(),
+        negotiation: this.integrationMode.getNegotiation(),
       },
     };
   }

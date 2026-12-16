@@ -1,8 +1,23 @@
 import type {
   Account,
   PaymentBackend,
+  Payment,
   TransferReceipt,
 } from "../core/types.js";
+
+export interface OnlinePaymentCreateInput {
+  merchantId: string;
+  buyerAccountId: string;
+  merchantAccountId: string;
+  orderId: string;
+  amount: number;
+  description: string;
+  idempotencyKey: string;
+}
+
+export interface OnlinePaymentState extends Payment {
+  version: number;
+}
 
 /**
  * Contract for the creator-side authoritative multiplayer implementation.
@@ -44,6 +59,12 @@ export class CreatorOnlineBackend implements PaymentBackend {
 }
 
 export interface CreatorOnlineFinanceTransport extends OnlinePaymentTransport {
+  createPayment(input: OnlinePaymentCreateInput): {
+    paymentId: string;
+    status: "pending";
+    version: number;
+  };
+  getPayment(paymentId: string): OnlinePaymentState | undefined;
   authorizePayment(input: {
     paymentId: string;
     playerIdentityId: string;
@@ -84,6 +105,13 @@ export class CreatorOnlineFinanceBackend extends CreatorOnlineBackend {
     private readonly financeTransport: CreatorOnlineFinanceTransport,
   ) {
     super(financeTransport);
+  }
+
+  createPayment(input: OnlinePaymentCreateInput) {
+    return this.financeTransport.createPayment(input);
+  }
+  getPayment(paymentId: string) {
+    return this.financeTransport.getPayment(paymentId);
   }
 
   authorizePayment(

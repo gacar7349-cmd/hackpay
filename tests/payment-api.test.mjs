@@ -44,6 +44,14 @@ import { SettlementEngine } from "../dist-test/economy/settlement.js";
 import { EconomicImpactService } from "../dist-test/economy/economic-events.js";
 import { BountyPlatform } from "../dist-test/economy/bounty-platform.js";
 import { MockOnlineFinanceTransport } from "../dist-test/online/mock-online-backend.js";
+import { IntegrationModeController } from "../dist-test/online/authoritative-contract.js";
+import {
+  AsyncCreatorTransportClient,
+  UnknownAuthoritativeResultError,
+} from "../dist-test/online/async-transport.js";
+import { EventInbox } from "../dist-test/online/event-contract.js";
+import { SchedulerOwnershipService } from "../dist-test/online/scheduler-ownership.js";
+import { VersionedWorldState } from "../dist-test/online/world-state.js";
 
 const ENTERPRISE_SERVICES = [
   {
@@ -1213,11 +1221,17 @@ test("virtual asset dependencies stay inside the gameplay resource graph", () =>
 test("gameplay rewards are idempotent and do not touch the ledger", () => {
   const state = new MemoryStateStore();
   const rewards = new GameplayRewardLedger(() => 1700000000000, state);
+  rewards.registerBudget({
+    budgetId: "security-research",
+    periodId: "period-test",
+    allocated: 100,
+  });
   const input = {
     operationId: "op_reward_1",
     playerIdentityId: "player-demo",
     budget: "security-research",
     amount: 10,
+    periodId: "period-test",
   };
   const first = rewards.claim(input);
   const second = rewards.claim(input);
@@ -1467,13 +1481,18 @@ test("fee models, budgets and periodic rewards are deterministic and idempotent"
   assert.equal(budgets.available(budget.budgetId), 60);
   const rewards = new GameplayRewardLedger(() => 1700000000000);
   rewards.registerBudget({
-    budgetId: "gameplay-test",
-    periodId: "period-test",
+    budgetId: "gameplay-test-a",
+    periodId: "period-a",
+    allocated: 100,
+  });
+  rewards.registerBudget({
+    budgetId: "gameplay-test-b",
+    periodId: "period-b",
     allocated: 100,
   });
   rewards.claim({
-    budget: "gameplay-test",
-    budgetId: "gameplay-test",
+    budget: "gameplay-test-a",
+    budgetId: "gameplay-test-a",
     amount: 10,
     operationId: "op-1",
     playerIdentityId: "player-demo",
@@ -1482,8 +1501,8 @@ test("fee models, budgets and periodic rewards are deterministic and idempotent"
     basis: "analysis",
   });
   rewards.claim({
-    budget: "gameplay-test",
-    budgetId: "gameplay-test",
+    budget: "gameplay-test-b",
+    budgetId: "gameplay-test-b",
     amount: 10,
     operationId: "op-1",
     playerIdentityId: "player-demo",
@@ -1494,8 +1513,8 @@ test("fee models, budgets and periodic rewards are deterministic and idempotent"
   assert.equal(rewards.list().length, 2);
   assert.equal(
     rewards.claim({
-      budget: "gameplay-test",
-      budgetId: "gameplay-test",
+      budget: "gameplay-test-a",
+      budgetId: "gameplay-test-a",
       amount: 10,
       operationId: "op-1",
       playerIdentityId: "player-demo",
@@ -1504,6 +1523,74 @@ test("fee models, budgets and periodic rewards are deterministic and idempotent"
       basis: "analysis",
     }).rewardId,
     rewards.list()[0].rewardId,
+  );
+});
+
+test("reward claims reject unknown, expired and conflicting budgets", () => {
+  const rewards = new GameplayRewardLedger(() => 2000);
+  assert.throws(
+    () =>
+      rewards.claim({
+        budget: "missing",
+        amount: 1,
+        operationId: "op",
+        playerIdentityId: "player",
+        periodId: "period",
+        rewardType: "analysis",
+      }),
+    /Unknown reward budget/,
+  );
+  rewards.registerBudget({
+    budgetId: "expired",
+    periodId: "period",
+    allocated: 10,
+    startsAt: 0,
+    endsAt: 1000,
+  });
+  assert.throws(
+    () =>
+      rewards.claim({
+        budget: "expired",
+        amount: 1,
+        operationId: "op",
+        playerIdentityId: "player",
+        periodId: "period",
+        rewardType: "analysis",
+      }),
+    /expired/,
+  );
+  const now = () => 2000;
+  const active = new GameplayRewardLedger(now);
+  active.registerBudget({
+    budgetId: "active",
+    periodId: "period",
+    allocated: 10,
+    startsAt: 0,
+    endsAt: 5000,
+  });
+  active.claim({
+    budget: "active",
+    amount: 1,
+    operationId: "op",
+    playerIdentityId: "player",
+    periodId: "period",
+    rewardType: "analysis",
+    basis: "quality:80",
+    idempotencyKey: "claim-1",
+  });
+  assert.throws(
+    () =>
+      active.claim({
+        budget: "active",
+        amount: 2,
+        operationId: "other",
+        playerIdentityId: "player",
+        periodId: "period",
+        rewardType: "analysis",
+        basis: "quality:80",
+        idempotencyKey: "claim-1",
+      }),
+    /idempotency conflict/,
   );
 });
 
@@ -1610,20 +1697,194 @@ test("creator finance mock replays idempotent requests without claiming multipla
     idempotencyKey: "transfer-1",
   });
   assert.equal(first.transferId, second.transferId);
+  const created = transport.createPayment({
+    merchantId: "merchant-test",
+    buyerAccountId: "a",
+    merchantAccountId: "b",
+    orderId: "order-1",
+    amount: 20,
+    description: "test payment",
+    idempotencyKey: "payment-1",
+  });
   const auth = transport.authorizePayment({
-    paymentId: "pay-1",
+    paymentId: created.paymentId,
     playerIdentityId: "p",
     requestId: "auth-1",
   });
   assert.deepEqual(
     transport.authorizePayment({
-      paymentId: "pay-1",
+      paymentId: created.paymentId,
       playerIdentityId: "p",
       requestId: "auth-1",
     }),
     auth,
   );
+  const capture = transport.capturePayment({
+    paymentId: created.paymentId,
+    requestId: "capture-1",
+  });
+  assert.equal(transport.getAccount("a").balance, 70);
+  assert.equal(transport.getAccount("b").balance, 30);
+  assert.throws(
+    () =>
+      transport.capturePayment({
+        paymentId: created.paymentId,
+        requestId: "capture-2",
+      }),
+    /cannot capture/,
+  );
+  const refund = transport.refundPayment({
+    paymentId: created.paymentId,
+    requestId: "refund-1",
+    expectedVersion: capture.version,
+  });
+  assert.equal(refund.status, "refunded");
   assert.equal(transport.getAccount("a").balance, 90);
+  assert.equal(transport.getAccount("b").balance, 10);
+  transport.configureBudget("budget-1", 5);
+  transport.reserveBudget({
+    budgetId: "budget-1",
+    amount: 3,
+    requestId: "reserve-1",
+  });
+  assert.throws(
+    () =>
+      transport.claimReward({
+        idempotencyKey: "reward-1",
+        playerIdentityId: "p",
+        operationId: "op",
+        amount: 3,
+        budgetId: "budget-1",
+      }),
+    /exceeded/,
+  );
+  const snapshot = transport.exportState();
+  const restored = new MockOnlineFinanceTransport();
+  restored.createAccount({ accountId: "a", iban: "A", owner: "A", balance: 0 });
+  restored.createAccount({ accountId: "b", iban: "B", owner: "B", balance: 0 });
+  restored.restoreState(snapshot);
+  assert.equal(restored.getPayment(created.paymentId).status, "refunded");
+});
+
+test("phase 7 contracts reject unauthorized modes, stale state and duplicate events", async () => {
+  const modes = new IntegrationModeController();
+  modes.useIntegrationTest();
+  assert.equal(modes.getMode(), "INTEGRATION_TEST");
+  await assert.rejects(
+    () =>
+      modes.activateCreator(
+        {
+          negotiate: async () => ({
+            protocolVersion: "hackpay.authoritative.v1",
+            mode: "CREATOR_AUTHORITATIVE",
+            capabilities: [
+              { capability: "payments", supported: true, version: "1" },
+            ],
+          }),
+        },
+        ["identity", "payments"],
+      ),
+    /negotiation failed/,
+  );
+  const events = new EventInbox();
+  const event = {
+    eventId: "e-1",
+    eventType: "payment.created",
+    schemaVersion: 1,
+    at: 1,
+    source: "mock",
+    correlationId: "c-1",
+    visibility: "player",
+    data: { amount: 10 },
+  };
+  assert.equal(events.append(event), true);
+  assert.equal(events.append(event), false);
+  const world = new VersionedWorldState("payments", { status: "pending" });
+  assert.deepEqual(
+    world.apply(
+      {
+        stateId: "payments",
+        baseVersion: 0,
+        nextVersion: 2,
+        eventIds: ["e-1"],
+        changes: { status: "paid" },
+      },
+      true,
+    ).reason,
+    "stale",
+  );
+  assert.equal(
+    world.apply(
+      {
+        stateId: "payments",
+        baseVersion: 1,
+        nextVersion: 2,
+        eventIds: ["e-1"],
+        changes: { status: "paid" },
+      },
+      true,
+    ).applied,
+    true,
+  );
+  const ownership = new SchedulerOwnershipService();
+  ownership.acquire(
+    {
+      jobId: "job-1",
+      ownerId: "server-a",
+      periodId: "p",
+      idempotencyKey: "j-1",
+    },
+    100,
+    50,
+  );
+  assert.throws(
+    () =>
+      ownership.acquire(
+        {
+          jobId: "job-1",
+          ownerId: "server-b",
+          periodId: "p",
+          idempotencyKey: "j-1",
+        },
+        110,
+        50,
+      ),
+    /held/,
+  );
+});
+
+test("async creator transport checks status after timeout instead of duplicating a write", async () => {
+  let reconnected = false;
+  const client = new AsyncCreatorTransportClient(
+    {
+      createPayment: async () => ({
+        requestId: "create-1",
+        status: "completed",
+      }),
+      getPayment: async () => undefined,
+      execute: async () => new Promise(() => {}),
+      getOperationStatus: async () => ({
+        requestId: "op-1",
+        status: "unknown",
+      }),
+      reconnect: async () => {
+        reconnected = true;
+      },
+    },
+    2,
+  );
+  await assert.rejects(
+    () =>
+      client.execute({
+        requestId: "op-1",
+        idempotencyKey: "op-1",
+        actorId: "player",
+        resourceId: "payment",
+        payload: {},
+      }),
+    UnknownAuthoritativeResultError,
+  );
+  assert.equal(reconnected, true);
 });
 
 test("player jobs execute only allowlisted handlers and store results", () => {

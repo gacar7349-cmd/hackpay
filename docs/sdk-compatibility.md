@@ -80,3 +80,13 @@ Phase 6 uses the same official surfaces only: `SaveStorage` through the local
 bounded daily lifecycle callback. Treasury, budgets, fee contracts, rewards,
 settlement and job handlers are mod-owned data structures. No new native
 financial, multiplayer, IDS, police or Heat API is claimed.
+
+## Phase 7 status
+
+The installed `@hotbunny/hackhub-content-sdk@0.27.0` types and current official
+documentation expose simulated HTTP/Network, events, apps, SaveStorage and
+Scheduler surfaces. They do not expose an authoritative creator ledger,
+server-side player identity provider or community-mod multiplayer transport.
+Phase 7 therefore adds contracts under `src/online/` and keeps
+`CREATOR_AUTHORITATIVE` disabled until a creator provider negotiates the
+required capabilities.

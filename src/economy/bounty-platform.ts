@@ -50,6 +50,23 @@ export class BountyPlatform {
         allowedEvidence: [...input.scope.allowedEvidence],
       },
     };
+    const sourceBudget = this.budgets
+      .list()
+      .find((budget) => budget.budgetId === bounty.budgetId);
+    if (!sourceBudget)
+      throw new Error(`Unknown bounty budget: ${bounty.budgetId}`);
+    if (sourceBudget.periodId !== bounty.periodId)
+      throw new Error("Bounty budget period mismatch");
+    if (sourceBudget.allocated - sourceBudget.spent < bounty.rewardAmount)
+      throw new Error("Bounty budget is insufficient");
+    if (!this.rewards.getBudget(bounty.budgetId))
+      this.rewards.registerBudget({
+        budgetId: bounty.budgetId,
+        periodId: bounty.periodId,
+        allocated: sourceBudget.allocated,
+        startsAt: this.now(),
+        endsAt: this.now() + 30 * 24 * 60 * 60 * 1000,
+      });
     this.bounties.set(bounty.bountyId, bounty);
     return cloneBounty(bounty);
   }

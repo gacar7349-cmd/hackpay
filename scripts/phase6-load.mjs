@@ -105,8 +105,8 @@ for (const count of [100, 1000, 10000]) {
     heapUsedMb: Number(
       (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(2),
     ),
-    queueLength: 0,
-    schedulerMs: 0,
+    queueLength: "N/A (no queue exercised)",
+    schedulerMs: "N/A (no scheduler exercised)",
     persistenceMs: Number(persistenceMs.toFixed(4)),
     mode: "sequential synthetic mixed workload",
   });

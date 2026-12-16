@@ -3836,10 +3836,11 @@ function clonePayment(payment) {
 
 // src/gameplay/rewards.ts
 var GameplayRewardLedger = class {
-  constructor(now = () => Date.now(), store, key = "rewards") {
+  constructor(now = () => Date.now(), store, key = "rewards", treasury) {
     this.now = now;
     this.store = store;
     this.key = key;
+    this.treasury = treasury;
     __publicField(this, "rewards", /* @__PURE__ */ new Map());
     __publicField(this, "budgets", /* @__PURE__ */ new Map());
     __publicField(this, "claimKeys", /* @__PURE__ */ new Map());
@@ -3856,32 +3857,56 @@ var GameplayRewardLedger = class {
     }
     for (const budget of embeddedBudgets)
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
-        this.budgets.set(budget.budgetId, { ...budget });
+        this.budgets.set(budget.budgetId, normalizeBudget(budget, this.now()));
     for (const budget of budgetRaw ?? [])
       if (budget.budgetId && Number.isSafeInteger(budget.allocated))
-        this.budgets.set(budget.budgetId, { ...budget });
+        this.budgets.set(budget.budgetId, normalizeBudget(budget, this.now()));
   }
   registerBudget(input) {
     if (!Number.isSafeInteger(input.allocated) || input.allocated <= 0)
       throw new Error("Reward budget must be positive");
     const existing = this.budgets.get(input.budgetId);
     if (existing) return { ...existing };
-    const budget = { ...input, reserved: 0, claimed: 0 };
+    if (!input.periodId)
+      throw new Error("Reward budget requires a billing period");
+    const startsAt = input.startsAt ?? this.now();
+    const endsAt = input.endsAt ?? startsAt + 30 * 24 * 60 * 60 * 1e3;
+    if (!Number.isSafeInteger(startsAt) || !Number.isSafeInteger(endsAt) || endsAt <= startsAt)
+      throw new Error("Reward budget period is invalid");
+    const budget = {
+      ...input,
+      startsAt,
+      endsAt,
+      status: "open",
+      reserved: 0,
+      claimed: 0
+    };
     this.budgets.set(input.budgetId, budget);
     this.persist();
     return { ...budget };
   }
   claim(input) {
     const rewardType = input.rewardType ?? "one_time";
-    const periodId = input.periodId ?? "lifetime";
-    const claimKey = `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
+    const periodId = input.periodId;
+    if (!periodId) throw new Error("Reward claim requires a billing period");
+    const claimKey = input.idempotencyKey ?? `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
     const existingId = this.claimKeys.get(claimKey);
     const existing = existingId ? this.rewards.get(existingId) : void 0;
-    if (existing) return { ...existing };
+    if (existing) {
+      const requestedBudgetId = input.budgetId ?? input.budget;
+      if (existing.amount !== input.amount || existing.budgetId !== requestedBudgetId || existing.basis !== input.basis)
+        throw new Error("Reward idempotency conflict");
+      return { ...existing };
+    }
     const budgetId = input.budgetId ?? input.budget;
-    if (!this.budgets.has(budgetId))
-      this.registerBudget({ budgetId, periodId, allocated: 1e6 });
     const budget = this.budgets.get(budgetId);
+    if (!budget) throw new Error(`Unknown reward budget: ${budgetId}`);
+    if (budget.periodId !== periodId)
+      throw new Error("Reward budget period mismatch");
+    if (budget.status === "closed" || budget.endsAt !== void 0 && this.now() >= budget.endsAt)
+      throw new Error("Reward budget has expired");
+    if (budget.startsAt !== void 0 && this.now() < budget.startsAt)
+      throw new Error("Reward budget is not active");
     if (!Number.isSafeInteger(input.amount) || input.amount <= 0 || budget.claimed + input.amount > budget.allocated)
       throw new Error("Reward budget exceeded");
     const reward = this.createReward({
@@ -3891,8 +3916,29 @@ var GameplayRewardLedger = class {
       budgetId,
       validationStatus: "validated",
       bookingReference: `reward:${input.operationId}:${rewardType}:${periodId}`,
-      idempotencyKey: `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`
+      idempotencyKey: claimKey
     });
+    if (this.treasury) {
+      const treasuryReference = `reward:${claimKey}`;
+      this.treasury.reserve(
+        "treasury.operating_cash",
+        input.amount,
+        treasuryReference
+      );
+      try {
+        this.treasury.post({
+          reference: treasuryReference,
+          description: "Gameplay reward funding",
+          debitAccountId: "treasury.gameplay_reward_reserves",
+          creditAccountId: "treasury.operating_cash",
+          amount: input.amount,
+          periodId,
+          sourceEventId: reward.bookingReference
+        });
+      } finally {
+        this.treasury.release(treasuryReference);
+      }
+    }
     budget.claimed += input.amount;
     this.rewards.set(reward.rewardId, reward);
     this.claimKeys.set(claimKey, reward.rewardId);
@@ -3908,6 +3954,10 @@ var GameplayRewardLedger = class {
   listBudgets() {
     return [...this.budgets.values()].map((budget) => ({ ...budget }));
   }
+  getBudget(budgetId) {
+    const budget = this.budgets.get(budgetId);
+    return budget ? { ...budget } : void 0;
+  }
   list() {
     return [...this.rewards.values()].map((reward) => ({ ...reward }));
   }
@@ -3921,7 +3971,7 @@ var GameplayRewardLedger = class {
     };
   }
   claimKey(reward) {
-    return `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`;
+    return reward.idempotencyKey ?? `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`;
   }
   persist() {
     this.store?.set(this.key, {
@@ -3932,6 +3982,15 @@ var GameplayRewardLedger = class {
     this.store?.set(`${this.key}-budgets`, this.listBudgets());
   }
 };
+function normalizeBudget(budget, now) {
+  const startsAt = budget.startsAt ?? now;
+  return {
+    ...budget,
+    startsAt,
+    endsAt: budget.endsAt ?? startsAt + 30 * 24 * 60 * 60 * 1e3,
+    status: budget.status ?? "open"
+  };
+}
 
 // src/gameplay/virtual-assets.ts
 var VirtualAssetRegistry = class {
@@ -5254,6 +5313,21 @@ var BountyPlatform = class {
         allowedEvidence: [...input.scope.allowedEvidence]
       }
     };
+    const sourceBudget = this.budgets.list().find((budget) => budget.budgetId === bounty.budgetId);
+    if (!sourceBudget)
+      throw new Error(`Unknown bounty budget: ${bounty.budgetId}`);
+    if (sourceBudget.periodId !== bounty.periodId)
+      throw new Error("Bounty budget period mismatch");
+    if (sourceBudget.allocated - sourceBudget.spent < bounty.rewardAmount)
+      throw new Error("Bounty budget is insufficient");
+    if (!this.rewards.getBudget(bounty.budgetId))
+      this.rewards.registerBudget({
+        budgetId: bounty.budgetId,
+        periodId: bounty.periodId,
+        allocated: sourceBudget.allocated,
+        startsAt: this.now(),
+        endsAt: this.now() + 30 * 24 * 60 * 60 * 1e3
+      });
     this.bounties.set(bounty.bountyId, bounty);
     return cloneBounty(bounty);
   }
@@ -5352,6 +5426,55 @@ function cloneReport(report) {
   return { ...report, evidenceIds: [...report.evidenceIds] };
 }
 
+// src/online/authoritative-contract.ts
+var IntegrationModeController = class {
+  constructor() {
+    __publicField(this, "mode", "OFFLINE_LOCAL");
+    __publicField(this, "negotiation");
+  }
+  getMode() {
+    return this.mode;
+  }
+  getNegotiation() {
+    return this.negotiation ? clone4(this.negotiation) : void 0;
+  }
+  useIntegrationTest() {
+    this.mode = "INTEGRATION_TEST";
+    this.negotiation = void 0;
+  }
+  async activateCreator(provider, requested) {
+    const negotiation = await provider.negotiate(
+      "hackpay.authoritative.v1",
+      requested
+    );
+    const required = [
+      "identity",
+      "payments",
+      "ledger",
+      "persistence"
+    ];
+    if (negotiation.mode !== "CREATOR_AUTHORITATIVE" || required.some(
+      (capability) => !negotiation.capabilities.find(
+        (entry) => entry.capability === capability
+      )?.supported
+    ))
+      throw new Error("Creator capability negotiation failed");
+    this.negotiation = clone4(negotiation);
+    this.mode = "CREATOR_AUTHORITATIVE";
+    return clone4(negotiation);
+  }
+  disableCreator() {
+    this.mode = "OFFLINE_LOCAL";
+    this.negotiation = void 0;
+  }
+};
+function clone4(value) {
+  return {
+    ...value,
+    capabilities: value.capabilities.map((entry) => ({ ...entry }))
+  };
+}
+
 // src/enterprise/runtime.ts
 var EnterpriseRuntime = class {
   constructor(options) {
@@ -5377,12 +5500,14 @@ var EnterpriseRuntime = class {
     __publicField(this, "economicImpacts");
     __publicField(this, "bounties");
     __publicField(this, "jobHandlers");
+    __publicField(this, "integrationMode");
     __publicField(this, "now");
     __publicField(this, "adminKey");
     __publicField(this, "stateStore");
     __publicField(this, "seenAlertIds", /* @__PURE__ */ new Set());
     this.now = options.now ?? (() => Date.now());
     this.adminKey = options.adminKey ?? "hackpay-local-admin";
+    this.integrationMode = new IntegrationModeController();
     this.stateStore = options.stateStore;
     this.registry = new EnterpriseRegistry(this.now);
     this.tickets = new SupportTicketService(this.now);
@@ -5396,7 +5521,6 @@ var EnterpriseRuntime = class {
     this.jobHandlers.registerBuiltIns();
     this.jobScheduler = new PlayerJobScheduler(this.jobs, this.jobHandlers);
     this.assets = new VirtualAssetRegistry(this.now);
-    this.rewards = new GameplayRewardLedger(this.now, options.stateStore);
     this.billingPeriods = new BillingPeriodService(
       this.now,
       options.stateStore
@@ -5407,6 +5531,12 @@ var EnterpriseRuntime = class {
       1e5,
       "enterprise:phase6:opening-capital",
       period.periodId
+    );
+    this.rewards = new GameplayRewardLedger(
+      this.now,
+      options.stateStore,
+      "rewards",
+      this.treasury
     );
     this.budgets = new BudgetService(this.now, options.stateStore);
     const departmentBudgets = [
@@ -5658,6 +5788,10 @@ var EnterpriseRuntime = class {
       bounties: {
         bounties: this.bounties.listBounties(),
         reports: this.bounties.listReports()
+      },
+      integration: {
+        mode: this.integrationMode.getMode(),
+        negotiation: this.integrationMode.getNegotiation()
       }
     };
   }
@@ -6083,15 +6217,16 @@ var import_hackhub_content_sdk4 = require("@hotbunny/hackhub-content-sdk");
 // src/applications/pages/app.html
 var app_default = `<!doctype html>
 <html><head><meta charset="utf-8"><style>
-body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:12px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}.muted{color:#7788ac}
+body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:12px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}
 </style></head>
-<body><h2>HackPay Enterprise Operations</h2><p>Live data from the registered HackPay service runtime.</p><div class="toolbar"><button onclick="refresh()">Refresh data</button><button onclick="action()">Run safe operation</button><button class="secondary" onclick="toggleRaw()">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
+<body><h2>HackPay Enterprise Operations</h2><p>Live data from the registered HackPay service runtime.</p><div class="toolbar"><button id="refresh">Refresh data</button><button id="action">Run safe operation</button><button class="secondary" id="rawToggle">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
 <script>
-function value(v){if(v===null||v===undefined)return "\u2014";if(typeof v==='object')return JSON.stringify(v);return String(v)}
-function render(v){let root=document.getElementById('view');root.innerHTML='';if(!v||typeof v!=='object'){root.textContent=value(v);return}let grid=document.createElement('div');grid.className='grid';Object.entries(v).filter(([k,x])=>typeof x!=='object').slice(0,8).forEach(([k,x])=>{let c=document.createElement('div');c.className='card';c.innerHTML='<div class="label">'+k+'</div><div class="value">'+value(x)+'</div>';grid.appendChild(c)});root.appendChild(grid);Object.entries(v).filter(([,x])=>Array.isArray(x)||typeof x==='object').forEach(([k,x])=>{let s=document.createElement('div');s.className='section';let h=document.createElement('h3');h.textContent=k;s.appendChild(h);if(Array.isArray(x)&&x.length&&typeof x[0]==='object'){let t=document.createElement('table');let keys=[...new Set(x.flatMap(o=>Object.keys(o)))].slice(0,7);t.innerHTML='<thead><tr>'+keys.map(a=>'<th>'+a+'</th>').join('')+'</tr></thead><tbody>'+x.slice(0,40).map(o=>'<tr>'+keys.map(a=>'<td>'+value(o[a])+'</td>').join('')+'</tr>').join('')+'</tbody>';s.appendChild(t)}else{let p=document.createElement('pre');p.style.display='block';p.textContent=JSON.stringify(x,null,2);s.appendChild(p)}root.appendChild(s)})}
-function refresh(){try{let v=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(v);document.getElementById('raw').textContent=JSON.stringify(v,null,2)}catch(e){render({error:String(e)})}}
-function action(){try{let v=typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'};render(v);document.getElementById('raw').textContent=JSON.stringify(v,null,2)}catch(e){render({error:String(e)})}}
-function toggleRaw(){let p=document.getElementById('raw');p.style.display=p.style.display==='block'?'none':'block'}refresh();
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};
+const display=(value)=>value===null||value===undefined?'\u2014':typeof value==='object'?JSON.stringify(value):String(value);
+function render(value){const root=document.getElementById('view');root.replaceChildren();if(!value||typeof value!=='object'){root.textContent=display(value);return}const grid=el('div',{className:'grid'});Object.entries(value).filter(([,item])=>typeof item!=='object').slice(0,8).forEach(([key,item])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:display(item)}));grid.append(card)});root.append(grid);Object.entries(value).filter(([,item])=>Array.isArray(item)||typeof item==='object').forEach(([key,item])=>{const section=el('div',{className:'section'});section.append(el('h3',{text:key}));if(Array.isArray(item)&&item.length&&typeof item[0]==='object'){const table=el('table');const head=el('thead');const row=el('tr');const keys=[...new Set(item.flatMap(object=>Object.keys(object)))].slice(0,7);keys.forEach(column=>row.append(el('th',{text:column})));head.append(row);const body=el('tbody');item.slice(0,40).forEach(object=>{const dataRow=el('tr');keys.forEach(column=>dataRow.append(el('td',{text:display(object[column])})));body.append(dataRow)});table.append(head,body);section.append(table)}else{const pre=el('pre',{text:JSON.stringify(item,null,2)});pre.style.display='block';section.append(pre)}root.append(section)})}
+function refresh(){try{const value=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
+function action(){try{const value=typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
+document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('action').addEventListener('click',action);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
 </script></body></html>
 `;
 
