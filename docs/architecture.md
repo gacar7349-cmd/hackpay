@@ -76,6 +76,18 @@ logical mesh boundary rather than a claim that every native tool hides the
 hostname. The mesh remains the enforcement point for service-to-service
 access.
 
+## Security control plane
+
+Phase 3 adds `src/security/` for identity management, policy enforcement,
+logical firewall/quarantine, SIEM correlation, digital forensics, incident
+response and scheduled lifecycle checks. `src/adapters/native-security.ts`
+contains the only native firewall bridge; its unavailable result is preserved
+instead of being replaced with a fake success.
+
+The security control plane is administrative and bounded. It can stop a
+service flow or rotate a simulated identity, but it cannot alter the
+double-entry ledger except by preventing a payment operation from reaching it.
+
 ## Online boundary
 
 `src/online/online-backend.ts` contains the creator integration contract. A

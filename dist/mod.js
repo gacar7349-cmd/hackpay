@@ -33,7 +33,7 @@ __export(index_exports, {
   default: () => HackPayMod
 });
 module.exports = __toCommonJS(index_exports);
-var import_hackhub_content_sdk = require("@hotbunny/hackhub-content-sdk");
+var import_hackhub_content_sdk2 = require("@hotbunny/hackhub-content-sdk");
 
 // src/core/extensions.ts
 function defineHackPayExtension(id, setup) {
@@ -628,10 +628,11 @@ var ServiceUnavailableError = class extends Error {
   }
 };
 var ServiceMesh = class {
-  constructor(client, now = () => Date.now(), serviceTokens = /* @__PURE__ */ new Map()) {
+  constructor(client, now = () => Date.now(), serviceTokens = /* @__PURE__ */ new Map(), firewall) {
     this.client = client;
     this.now = now;
     this.serviceTokens = serviceTokens;
+    this.firewall = firewall;
     __publicField(this, "definitions", /* @__PURE__ */ new Map());
     __publicField(this, "statuses", /* @__PURE__ */ new Map());
     __publicField(this, "active", /* @__PURE__ */ new Map());
@@ -670,6 +671,31 @@ var ServiceMesh = class {
     const source = this.requireDefinition(input.source);
     const correlationId = input.correlationId ?? `corr_${Random.id(14)}`;
     this.assertReachable(source, target);
+    const policy = this.firewall?.evaluate({
+      serviceId: target.serviceId,
+      sourceZone: source.zone,
+      destinationZone: target.zone,
+      sourceService: source.serviceId,
+      destinationService: target.serviceId,
+      port: 443,
+      at: this.now()
+    });
+    if (policy && !policy.allowed) {
+      this.record({
+        correlationId,
+        source: source.serviceId,
+        target: target.serviceId,
+        path: input.path,
+        attempt: 0,
+        status: "rejected",
+        at: this.now()
+      });
+      throw new ServiceUnavailableError(
+        target.serviceId,
+        `Service policy denied ${source.serviceId} -> ${target.serviceId}: ${policy.reason}`,
+        "rejected"
+      );
+    }
     const status = this.statuses.get(target.serviceId);
     if (status === "offline" || status === "maintenance") {
       throw new ServiceUnavailableError(
@@ -690,6 +716,8 @@ var ServiceMesh = class {
               headers: {
                 "content-type": "application/json",
                 "x-hackpay-correlation-id": correlationId,
+                "x-hackpay-operation-id": correlationId,
+                "x-hackpay-attempt": String(attempt),
                 "x-hackpay-source": source.serviceId,
                 "x-hackpay-target": target.serviceId,
                 ...this.serviceTokens.has(target.serviceId) ? {
@@ -762,6 +790,13 @@ var ServiceMesh = class {
   }
   clearExchanges() {
     this.exchanges.length = 0;
+  }
+  rotateServiceToken(serviceId) {
+    this.requireDefinition(serviceId);
+    if (!(this.serviceTokens instanceof Map)) {
+      throw new Error("Service token store is not mutable");
+    }
+    this.serviceTokens.set(serviceId, Random.id(24));
   }
   assertReachable(source, target) {
     if (target.allowedCallers.length && !target.allowedCallers.includes(source.serviceId)) {
@@ -843,12 +878,13 @@ async function withTimeout(promise, timeoutMs) {
 
 // src/core/http-api.ts
 var HackPayApi = class {
-  constructor(service2, adminKey, monitor, scenarios, mesh) {
+  constructor(service2, adminKey, monitor, scenarios, mesh, security) {
     this.service = service2;
     this.adminKey = adminKey;
     this.monitor = monitor;
     this.scenarios = scenarios;
     this.mesh = mesh;
+    this.security = security;
   }
   async handle(request) {
     try {
@@ -900,6 +936,155 @@ var HackPayApi = class {
         return this.ok({
           success: true,
           exchanges: this.mesh?.getExchanges() ?? []
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/status") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          security: this.requireSecurity().getStatus()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/events") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          events: this.requireSecurity().soc.listEvents({
+            category: query.category,
+            service: query.service,
+            severity: query.severity,
+            status: query.status,
+            correlationId: query.correlation_id
+          })
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/alerts") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          alerts: this.requireSecurity().soc.listAlerts()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/incidents") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          incidents: this.requireSecurity().incidents.list()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/forensics/cases") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          cases: this.requireSecurity().forensics.listCases()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/policies") {
+        this.requireAdmin(request);
+        const security = this.requireSecurity();
+        return this.ok({
+          success: true,
+          version: security.policies.getVersion(),
+          rules: security.policies.list(),
+          changes: security.policies.getChanges()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/firewall") {
+        this.requireAdmin(request);
+        const security = this.requireSecurity();
+        return this.ok({
+          success: true,
+          status: security.firewall.getStatus(),
+          quarantined: security.firewall.listQuarantined()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/security/identities") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          identities: this.requireSecurity().identities.list()
+        });
+      }
+      const incidentAction = match(
+        path,
+        /^\/v1\/security\/incidents\/([^/]+)\/transition$/
+      );
+      if (request.method === "POST" && incidentAction) {
+        this.requireAdmin(request);
+        const state = stringField(
+          body,
+          "state"
+        );
+        const incident = this.requireSecurity().incidents.transition(
+          incidentAction[0],
+          state,
+          stringField(body, "action", false)
+        );
+        return this.ok({ success: true, incident });
+      }
+      const sessionAction = match(
+        path,
+        /^\/v1\/security\/sessions\/([^/]+)\/revoke$/
+      );
+      if (request.method === "POST" && sessionAction) {
+        this.requireAdmin(request);
+        this.requireSecurity().identities.revokeSession(sessionAction[0]);
+        return this.ok({
+          success: true,
+          session_id: sessionAction[0],
+          status: "revoked"
+        });
+      }
+      const identityAction = match(
+        path,
+        /^\/v1\/security\/identities\/([^/]+)\/rotate-key$/
+      );
+      if (request.method === "POST" && identityAction) {
+        this.requireAdmin(request);
+        const version = this.requireSecurity().identities.rotateKey(
+          identityAction[0]
+        );
+        return this.ok({
+          success: true,
+          identity_id: identityAction[0],
+          key_version: version
+        });
+      }
+      const serviceKeyAction = match(
+        path,
+        /^\/v1\/security\/services\/([^/]+)\/rotate-key$/
+      );
+      if (request.method === "POST" && serviceKeyAction) {
+        this.requireAdmin(request);
+        if (!this.mesh) {
+          throw new PaymentError(
+            "security_not_configured",
+            "Service mesh is not configured",
+            503
+          );
+        }
+        this.mesh.rotateServiceToken(serviceKeyAction[0]);
+        const identityId = `svc.${serviceKeyAction[0]}`;
+        const security = this.requireSecurity();
+        const keyVersion = security.identities.get(identityId) ? security.identities.rotateKey(identityId) : void 0;
+        return this.ok({
+          success: true,
+          service: serviceKeyAction[0],
+          status: "rotated",
+          key_version: keyVersion
+        });
+      }
+      const quarantineAction = match(
+        path,
+        /^\/v1\/security\/services\/([^/]+)\/quarantine$/
+      );
+      if (request.method === "POST" && quarantineAction) {
+        this.requireAdmin(request);
+        this.requireSecurity().firewall.quarantine(quarantineAction[0]);
+        return this.ok({
+          success: true,
+          service: quarantineAction[0],
+          status: "quarantined"
         });
       }
       if (request.method === "POST" && path === "/v1/merchants") {
@@ -1060,6 +1245,16 @@ var HackPayApi = class {
       );
     }
   }
+  requireSecurity() {
+    if (!this.security) {
+      throw new PaymentError(
+        "security_not_configured",
+        "Security control plane is not configured",
+        503
+      );
+    }
+    return this.security;
+  }
   requireMerchant(request) {
     const apiKey = header(request, "x-api-key") ?? bearerToken(request);
     const merchant = apiKey ? this.service.getMerchantByApiKey(apiKey) : void 0;
@@ -1197,8 +1392,9 @@ function publicCheckout(session, includeToken = true) {
 
 // src/core/security-monitor.ts
 var SecurityMonitor = class {
-  constructor(extensions) {
+  constructor(extensions, soc) {
     this.extensions = extensions;
+    this.soc = soc;
     __publicField(this, "events", []);
     __publicField(this, "alerts", []);
     __publicField(this, "maxEntries", 250);
@@ -1213,6 +1409,17 @@ var SecurityMonitor = class {
     };
     this.events.push(event);
     this.trim(this.events);
+    const details = asRecord(event.data);
+    this.soc?.ingest({
+      category: auditCategory(kind),
+      severity: auditSeverity(kind),
+      service: readString(details, "service") ?? readString(details, "target") ?? "unknown",
+      zone: readZone(details.zone),
+      summary,
+      correlationId: readString(details, "correlationId") ?? readString(details, "correlation_id"),
+      data: details,
+      at: event.at
+    });
     return { ...event };
   }
   alert(alert) {
@@ -1274,11 +1481,6 @@ var SecurityMonitor = class {
   }
   observeWiresharkStarted(data) {
     this.record("wireshark.started", "Wireshark capture started", data);
-    this.alert({
-      code: "wireshark_capture_started",
-      message: "A player started packet capture near the payment infrastructure",
-      severity: "medium"
-    });
   }
   observeWiresharkStopped(data) {
     this.record("wireshark.stopped", "Wireshark capture stopped", data);
@@ -1324,6 +1526,37 @@ function safeData(value) {
   } catch {
     return String(value);
   }
+}
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+function readString(value, key) {
+  return typeof value[key] === "string" ? value[key] : void 0;
+}
+function readZone(value) {
+  const zones = [
+    "PUBLIC_EDGE",
+    "DMZ",
+    "APPLICATION",
+    "INTERNAL_SERVICES",
+    "RESTRICTED_FINANCIAL",
+    "CRITICAL_INFRASTRUCTURE"
+  ];
+  return zones.includes(value) ? value : "PUBLIC_EDGE";
+}
+function auditCategory(kind) {
+  if (kind === "http.intercepted") return "policy_violation";
+  if (kind === "network.packet" || kind.startsWith("wireshark."))
+    return "network_observation";
+  if (kind === "bank.transfer" || kind.startsWith("database."))
+    return "ledger_reconciliation";
+  if (kind === "security.scenario") return "scenario";
+  return "native_event";
+}
+function auditSeverity(kind) {
+  if (kind === "http.intercepted" || kind === "database.changed") return "high";
+  if (kind === "bank.transfer") return "low";
+  return "low";
 }
 
 // src/core/scenario-engine.ts
@@ -1519,6 +1752,855 @@ function cloneScenario(scenario) {
   };
 }
 
+// src/adapters/native-security.ts
+var import_hackhub_content_sdk = require("@hotbunny/hackhub-content-sdk");
+function createHackHubNativeFirewallAdapter() {
+  return {
+    inspect(ip) {
+      try {
+        const firewall = import_hackhub_content_sdk.Network.getFirewall(ip);
+        return firewall ? {
+          available: true,
+          rules: firewall.rules.map((rule) => ({ ...rule }))
+        } : { available: false, rules: [], error: "no_native_firewall_for_ip" };
+      } catch (error) {
+        return {
+          available: false,
+          rules: [],
+          error: error instanceof Error ? error.message : String(error)
+        };
+      }
+    },
+    addRule(ip, rule) {
+      import_hackhub_content_sdk.Network.addFirewallRule(ip, rule);
+    },
+    removeRule(ip, port) {
+      import_hackhub_content_sdk.Network.removeFirewallRule(ip, port);
+    },
+    isBlocked(ip, port) {
+      return import_hackhub_content_sdk.Network.isRequestBlocked(ip, port);
+    }
+  };
+}
+
+// src/security/control-plane.ts
+var SecurityControlPlane = class {
+  constructor(identities, policies, firewall, soc, forensics, incidents, lifecycle) {
+    this.identities = identities;
+    this.policies = policies;
+    this.firewall = firewall;
+    this.soc = soc;
+    this.forensics = forensics;
+    this.incidents = incidents;
+    this.lifecycle = lifecycle;
+  }
+  getStatus() {
+    return {
+      identityCount: this.identities.list().length,
+      activeSessions: this.identities.getActiveSessionCount(),
+      policyVersion: this.policies.getVersion(),
+      firewall: this.firewall.getStatus(),
+      siem: this.soc.getStatus(),
+      incidentCount: this.incidents.list().length,
+      forensicCaseCount: this.forensics.listCases().length,
+      lifecycleChecks: this.lifecycle.getResults().length
+    };
+  }
+};
+
+// src/security/identity.ts
+var IdentityService = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "identities", /* @__PURE__ */ new Map());
+    __publicField(this, "sessions", /* @__PURE__ */ new Map());
+    __publicField(this, "roles", /* @__PURE__ */ new Map());
+    this.registerRole("gateway", ["payment:create", "payment:read"]);
+    this.registerRole("risk", ["risk:assess", "security:observe"]);
+    this.registerRole("ledger", ["ledger:post", "ledger:read"]);
+    this.registerRole("settlement", ["settlement:execute"]);
+    this.registerRole("security-analyst", ["security:read", "forensics:read"]);
+    this.registerRole("security-admin", ["security:*", "incident:*"]);
+  }
+  registerRole(roleId, permissions) {
+    if (!roleId.trim()) throw new Error("Role id is required");
+    this.roles.set(roleId, {
+      roleId,
+      permissions: [...new Set(permissions)]
+    });
+  }
+  register(input) {
+    if (this.identities.has(input.identityId)) {
+      throw new Error(`Identity already exists: ${input.identityId}`);
+    }
+    if (input.expiresAt !== void 0 && input.expiresAt <= this.now()) {
+      throw new Error("Identity expiry must be in the future");
+    }
+    const identity = {
+      identityId: input.identityId,
+      kind: input.kind,
+      displayName: input.displayName,
+      roles: [...new Set(input.roles ?? [])],
+      directPermissions: [...new Set(input.permissions ?? [])],
+      zone: input.zone,
+      active: true,
+      keyVersion: 1,
+      createdAt: this.now(),
+      expiresAt: input.expiresAt
+    };
+    this.identities.set(identity.identityId, identity);
+    return cloneIdentity(identity);
+  }
+  get(identityId) {
+    const identity = this.identities.get(identityId);
+    return identity ? cloneIdentity(identity) : void 0;
+  }
+  list() {
+    return [...this.identities.values()].map(cloneIdentity);
+  }
+  createSession(identityId, ttlMs) {
+    const identity = this.requireIdentity(identityId);
+    const current = this.now();
+    if (!this.isIdentityActive(identity, current)) {
+      throw new Error(`Identity is not active: ${identityId}`);
+    }
+    if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0) {
+      throw new Error("Session TTL must be a positive safe integer");
+    }
+    const session = {
+      sessionId: `sess_${Random.id(16)}`,
+      identityId,
+      issuedAt: current,
+      expiresAt: current + ttlMs,
+      keyVersion: identity.keyVersion
+    };
+    this.sessions.set(session.sessionId, session);
+    return { ...session };
+  }
+  authorize(sessionId, permission, resource, zone) {
+    const session = this.sessions.get(sessionId);
+    if (!session)
+      return { allowed: false, reason: "unknown_session", sessionId };
+    const identity = this.identities.get(session.identityId);
+    if (!identity) {
+      return {
+        allowed: false,
+        reason: "unknown_identity",
+        identityId: session.identityId,
+        sessionId
+      };
+    }
+    const current = this.now();
+    if (session.revokedAt !== void 0) {
+      return {
+        allowed: false,
+        reason: "session_revoked",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    if (session.expiresAt <= current) {
+      return {
+        allowed: false,
+        reason: "session_expired",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    if (session.keyVersion !== identity.keyVersion) {
+      return {
+        allowed: false,
+        reason: "key_rotated",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    if (!this.isIdentityActive(identity, current)) {
+      return {
+        allowed: false,
+        reason: identity.expiresAt !== void 0 && identity.expiresAt <= current ? "identity_expired" : "identity_inactive",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    if (zone && identity.zone !== zone) {
+      return {
+        allowed: false,
+        reason: "zone_denied",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    if (!this.hasPermission(identity, permission, resource)) {
+      return {
+        allowed: false,
+        reason: "permission_denied",
+        identityId: identity.identityId,
+        sessionId
+      };
+    }
+    return {
+      allowed: true,
+      reason: "allowed",
+      identityId: identity.identityId,
+      sessionId
+    };
+  }
+  revokeSession(sessionId) {
+    const session = this.sessions.get(sessionId);
+    if (session && session.revokedAt === void 0)
+      session.revokedAt = this.now();
+  }
+  revokeIdentity(identityId) {
+    const identity = this.requireIdentity(identityId);
+    identity.active = false;
+    for (const session of this.sessions.values()) {
+      if (session.identityId === identityId)
+        this.revokeSession(session.sessionId);
+    }
+  }
+  rotateKey(identityId) {
+    const identity = this.requireIdentity(identityId);
+    identity.keyVersion += 1;
+    return identity.keyVersion;
+  }
+  listSessions() {
+    return [...this.sessions.values()].map((session) => ({ ...session }));
+  }
+  getActiveSessionCount() {
+    const current = this.now();
+    return [...this.sessions.values()].filter(
+      (session) => session.revokedAt === void 0 && session.expiresAt > current
+    ).length;
+  }
+  purgeExpired() {
+    const current = this.now();
+    let removed = 0;
+    for (const [sessionId, session] of this.sessions) {
+      if (session.expiresAt <= current || session.revokedAt !== void 0) {
+        this.sessions.delete(sessionId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+  requireIdentity(identityId) {
+    const identity = this.identities.get(identityId);
+    if (!identity) throw new Error(`Unknown identity: ${identityId}`);
+    return identity;
+  }
+  isIdentityActive(identity, now) {
+    return identity.active && (identity.expiresAt === void 0 || identity.expiresAt > now);
+  }
+  hasPermission(identity, permission, resource) {
+    const requested = resource ? `${permission}:${resource}` : permission;
+    const permissions = [
+      ...identity.directPermissions,
+      ...identity.roles.flatMap(
+        (role) => this.roles.get(role)?.permissions ?? []
+      )
+    ];
+    return permissions.some((granted) => matchesPermission(granted, requested));
+  }
+};
+function matchesPermission(granted, requested) {
+  if (granted === "*") return true;
+  if (granted === requested) return true;
+  return granted.endsWith(":*") && requested.startsWith(granted.slice(0, -1));
+}
+function cloneIdentity(identity) {
+  return {
+    ...identity,
+    roles: [...identity.roles],
+    directPermissions: [...identity.directPermissions]
+  };
+}
+
+// src/security/firewall.ts
+var LogicalFirewall = class {
+  constructor(policies, native) {
+    this.policies = policies;
+    this.native = native;
+    __publicField(this, "quarantined", /* @__PURE__ */ new Set());
+  }
+  evaluate(request) {
+    if (this.quarantined.has(request.serviceId)) {
+      return {
+        allowed: false,
+        reason: "service_quarantined",
+        policyVersion: this.policies.getVersion()
+      };
+    }
+    return this.policies.decide(request);
+  }
+  quarantine(serviceId) {
+    this.quarantined.add(serviceId);
+  }
+  release(serviceId) {
+    this.quarantined.delete(serviceId);
+  }
+  isQuarantined(serviceId) {
+    return this.quarantined.has(serviceId);
+  }
+  listQuarantined() {
+    return [...this.quarantined];
+  }
+  syncNativeRule(ip, rule) {
+    if (!this.native)
+      return { applied: false, error: "native_adapter_unconfigured" };
+    const status = this.native.inspect(ip);
+    if (!status.available)
+      return {
+        applied: false,
+        error: status.error ?? "native_firewall_unavailable"
+      };
+    try {
+      this.native.addRule(ip, rule);
+      return { applied: true };
+    } catch (error) {
+      return {
+        applied: false,
+        error: error instanceof Error ? error.message : String(error)
+      };
+    }
+  }
+  inspectNative(ip) {
+    return this.native?.inspect(ip) ?? {
+      available: false,
+      rules: [],
+      error: "native_adapter_unconfigured"
+    };
+  }
+  getStatus() {
+    const nativeStatus = this.native?.inspect("10.77.0.10");
+    return {
+      quarantined: this.listQuarantined(),
+      policyVersion: this.policies.getVersion(),
+      native: !this.native ? "unconfigured" : nativeStatus?.available ? "available" : "unavailable"
+    };
+  }
+  installDefaultPolicies() {
+    const base = {
+      enabled: true,
+      priority: 100,
+      version: 0
+    };
+    const rules = [
+      {
+        ...base,
+        ruleId: "gateway-to-auth",
+        action: "allow",
+        sourceZone: "PUBLIC_EDGE",
+        destinationZone: "DMZ",
+        sourceService: "gateway",
+        destinationService: "auth",
+        port: 443,
+        reason: "Gateway authentication flow"
+      },
+      {
+        ...base,
+        ruleId: "gateway-to-application",
+        action: "allow",
+        sourceZone: "PUBLIC_EDGE",
+        destinationZone: "APPLICATION",
+        sourceService: "gateway",
+        port: 443,
+        reason: "Gateway application flow"
+      },
+      {
+        ...base,
+        ruleId: "gateway-to-financial",
+        action: "allow",
+        sourceZone: "PUBLIC_EDGE",
+        destinationZone: "RESTRICTED_FINANCIAL",
+        sourceService: "gateway",
+        port: 443,
+        reason: "Gateway financial processing flow"
+      },
+      {
+        ...base,
+        ruleId: "default-internal-deny",
+        action: "deny",
+        sourceZone: "*",
+        destinationZone: "*",
+        priority: -1e3,
+        reason: "Default deny between service zones"
+      }
+    ];
+    for (const rule of rules) this.policies.upsert(rule);
+  }
+};
+
+// src/security/forensics.ts
+var ForensicsService = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "cases", /* @__PURE__ */ new Map());
+  }
+  createCase(title, incidentId) {
+    const forensicCase = {
+      caseId: `case_${Random.id(12)}`,
+      title,
+      incidentId,
+      status: "open",
+      createdAt: this.now(),
+      evidence: [],
+      findings: []
+    };
+    this.cases.set(forensicCase.caseId, forensicCase);
+    return cloneCase(forensicCase);
+  }
+  addEvidence(caseId, source, payload, retentionUntil) {
+    const forensicCase = this.requireCase(caseId);
+    if (forensicCase.status === "closed")
+      throw new Error("Forensic case is closed");
+    const item = {
+      evidenceId: `ev_${Random.id(12)}`,
+      source,
+      capturedAt: this.now(),
+      payload: cloneData(payload),
+      integrityDigest: digest(payload),
+      retentionUntil
+    };
+    forensicCase.evidence.push(item);
+    return cloneEvidence(item);
+  }
+  addEvent(caseId, event) {
+    return this.addEvidence(caseId, `siem:${event.eventId}`, {
+      eventId: event.eventId,
+      category: event.category,
+      severity: event.severity,
+      service: event.service,
+      zone: event.zone,
+      correlationId: event.correlationId,
+      summary: event.summary,
+      at: event.at
+    });
+  }
+  addFinding(caseId, finding) {
+    const forensicCase = this.requireCase(caseId);
+    if (!forensicCase.findings.includes(finding))
+      forensicCase.findings.push(finding);
+  }
+  verifyEvidence(caseId) {
+    const forensicCase = this.requireCase(caseId);
+    return forensicCase.evidence.map((item) => ({
+      evidenceId: item.evidenceId,
+      intact: item.integrityDigest === digest(item.payload)
+    }));
+  }
+  closeCase(caseId) {
+    this.requireCase(caseId).status = "closed";
+  }
+  listCases() {
+    return [...this.cases.values()].map(cloneCase);
+  }
+  getCase(caseId) {
+    const forensicCase = this.cases.get(caseId);
+    return forensicCase ? cloneCase(forensicCase) : void 0;
+  }
+  requireCase(caseId) {
+    const forensicCase = this.cases.get(caseId);
+    if (!forensicCase) throw new Error(`Unknown forensic case: ${caseId}`);
+    return forensicCase;
+  }
+};
+function cloneCase(forensicCase) {
+  return {
+    ...forensicCase,
+    evidence: forensicCase.evidence.map(cloneEvidence),
+    findings: [...forensicCase.findings]
+  };
+}
+function cloneEvidence(item) {
+  return { ...item, payload: cloneData(item.payload) };
+}
+function cloneData(data) {
+  return JSON.parse(JSON.stringify(data));
+}
+function digest(value) {
+  const text = JSON.stringify(value);
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `fnv1a_${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+// src/security/incident-response.ts
+var ALLOWED = {
+  DETECTED: ["TRIAGED", "CLOSED"],
+  TRIAGED: ["INVESTIGATING", "CONTAINED", "CLOSED"],
+  INVESTIGATING: ["CONFIRMED", "CONTAINED", "CLOSED"],
+  CONFIRMED: ["CONTAINED", "CLOSED"],
+  CONTAINED: ["REMEDIATING", "RECOVERING"],
+  REMEDIATING: ["RECOVERING", "CONTAINED"],
+  RECOVERING: ["RESOLVED", "CONTAINED"],
+  RESOLVED: ["CLOSED"],
+  CLOSED: []
+};
+var IncidentResponseService = class {
+  constructor(now = () => Date.now(), callbacks = {}) {
+    this.now = now;
+    this.callbacks = callbacks;
+    __publicField(this, "incidents", /* @__PURE__ */ new Map());
+  }
+  open(input) {
+    const at = this.now();
+    const incident = {
+      incidentId: `inc_${Random.id(12)}`,
+      title: input.title,
+      severity: input.severity,
+      service: input.service,
+      zone: input.zone,
+      correlationId: input.correlationId,
+      status: "DETECTED",
+      createdAt: at,
+      updatedAt: at,
+      evidenceIds: [...input.evidenceIds ?? []],
+      actions: []
+    };
+    this.incidents.set(incident.incidentId, incident);
+    return cloneIncident(incident);
+  }
+  transition(incidentId, next, action) {
+    const incident = this.require(incidentId);
+    if (!ALLOWED[incident.status].includes(next)) {
+      throw new Error(
+        `Invalid incident transition ${incident.status} -> ${next}`
+      );
+    }
+    incident.status = next;
+    incident.updatedAt = this.now();
+    if (action) incident.actions.push(action);
+    if (next === "CONTAINED") {
+      this.callbacks.quarantine?.(incident.service);
+      incident.actions.push(`service_quarantined:${incident.service}`);
+    }
+    if (next === "RECOVERING") {
+      this.callbacks.release?.(incident.service);
+      incident.actions.push(`service_released:${incident.service}`);
+    }
+    return cloneIncident(incident);
+  }
+  attachEvidence(incidentId, evidenceId) {
+    const incident = this.require(incidentId);
+    if (!incident.evidenceIds.includes(evidenceId))
+      incident.evidenceIds.push(evidenceId);
+    incident.updatedAt = this.now();
+  }
+  list() {
+    return [...this.incidents.values()].map(cloneIncident);
+  }
+  get(incidentId) {
+    const incident = this.incidents.get(incidentId);
+    return incident ? cloneIncident(incident) : void 0;
+  }
+  require(incidentId) {
+    const incident = this.incidents.get(incidentId);
+    if (!incident) throw new Error(`Unknown incident: ${incidentId}`);
+    return incident;
+  }
+};
+function cloneIncident(incident) {
+  return {
+    ...incident,
+    evidenceIds: [...incident.evidenceIds],
+    actions: [...incident.actions]
+  };
+}
+
+// src/security/security-lifecycle.ts
+var SecurityLifecycle = class {
+  constructor(now = () => Date.now(), soc) {
+    this.now = now;
+    this.soc = soc;
+    __publicField(this, "results", []);
+  }
+  runChecks(input) {
+    const at = this.now();
+    const results = [
+      this.result(
+        "service-inventory",
+        input.serviceCount >= 10,
+        "Service inventory is complete",
+        "monitor",
+        "INTERNAL_SERVICES",
+        at
+      ),
+      this.result(
+        "policy-version",
+        input.policyVersion > 1,
+        "Security policy is versioned",
+        "monitor",
+        "INTERNAL_SERVICES",
+        at
+      ),
+      this.result(
+        "ledger-balance",
+        input.ledgerBalanced,
+        "Ledger consistency check",
+        "ledger",
+        "RESTRICTED_FINANCIAL",
+        at
+      ),
+      this.result(
+        "quarantine-review",
+        input.quarantinedCount === 0,
+        "Quarantine queue review",
+        "monitor",
+        "INTERNAL_SERVICES",
+        at
+      )
+    ];
+    this.results.push(...results);
+    if (this.results.length > 250)
+      this.results.splice(0, this.results.length - 250);
+    for (const result of results) {
+      if (result.status !== "passed") {
+        this.soc?.ingest({
+          category: "configuration",
+          severity: result.status === "failed" ? "high" : "medium",
+          service: result.service,
+          zone: result.zone,
+          summary: result.summary,
+          state: result.status
+        });
+      }
+    }
+    return results.map((result) => ({ ...result }));
+  }
+  getResults() {
+    return this.results.map((result) => ({ ...result }));
+  }
+  result(checkId, passed, summary, service2, zone, at) {
+    return {
+      checkId,
+      at,
+      status: passed ? "passed" : "failed",
+      summary,
+      service: service2,
+      zone
+    };
+  }
+};
+
+// src/security/security-policy.ts
+var SecurityPolicyEngine = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "rules", /* @__PURE__ */ new Map());
+    __publicField(this, "changes", []);
+    __publicField(this, "policyVersion", 1);
+  }
+  upsert(rule) {
+    if (!rule.ruleId.trim()) throw new Error("Policy rule id is required");
+    if (!Number.isSafeInteger(rule.priority)) {
+      throw new Error("Policy priority must be a safe integer");
+    }
+    if (rule.port !== void 0 && (!Number.isInteger(rule.port) || rule.port < 1 || rule.port > 65535)) {
+      throw new Error("Policy port is invalid");
+    }
+    const version = ++this.policyVersion;
+    const next = { ...rule, version };
+    const action = this.rules.has(rule.ruleId) ? "updated" : "created";
+    this.rules.set(rule.ruleId, next);
+    this.changes.push({
+      at: this.now(),
+      action,
+      ruleId: rule.ruleId,
+      version,
+      reason: rule.reason
+    });
+    this.trimChanges();
+    return { ...next };
+  }
+  remove(ruleId, reason) {
+    if (!this.rules.delete(ruleId)) return;
+    const version = ++this.policyVersion;
+    this.changes.push({
+      at: this.now(),
+      action: "removed",
+      ruleId,
+      version,
+      reason
+    });
+    this.trimChanges();
+  }
+  decide(request) {
+    const at = request.at ?? this.now();
+    const matching = [...this.rules.values()].filter(
+      (rule2) => rule2.enabled && isActive(rule2, at) && matches(rule2, request)
+    ).sort(
+      (left, right) => right.priority - left.priority || right.version - left.version
+    );
+    const rule = matching[0];
+    if (!rule) {
+      return {
+        allowed: false,
+        reason: "default_deny",
+        policyVersion: this.policyVersion
+      };
+    }
+    return {
+      allowed: rule.action === "allow",
+      reason: rule.reason,
+      ruleId: rule.ruleId,
+      policyVersion: this.policyVersion
+    };
+  }
+  list() {
+    return [...this.rules.values()].map((rule) => ({ ...rule }));
+  }
+  getChanges() {
+    return this.changes.map((change) => ({ ...change }));
+  }
+  getVersion() {
+    return this.policyVersion;
+  }
+  trimChanges() {
+    if (this.changes.length > 250)
+      this.changes.splice(0, this.changes.length - 250);
+  }
+};
+function isActive(rule, at) {
+  return (rule.validFrom === void 0 || rule.validFrom <= at) && (rule.expiresAt === void 0 || rule.expiresAt > at);
+}
+function matches(rule, request) {
+  return matchesValue(rule.sourceZone, request.sourceZone) && matchesValue(rule.destinationZone, request.destinationZone) && (!rule.sourceService || rule.sourceService === request.sourceService) && (!rule.destinationService || rule.destinationService === request.destinationService) && (rule.port === void 0 || rule.port === request.port);
+}
+function matchesValue(expected, actual) {
+  return expected === "*" || expected === actual;
+}
+
+// src/security/siem.ts
+var SecurityOperationsCenter = class {
+  constructor(now = () => Date.now(), onAlert) {
+    this.now = now;
+    this.onAlert = onAlert;
+    __publicField(this, "events", []);
+    __publicField(this, "alerts", []);
+    __publicField(this, "maxEntries", 500);
+  }
+  ingest(input) {
+    const event = {
+      ...input,
+      eventId: `sec_${Random.id(14)}`,
+      at: input.at ?? this.now(),
+      evidence: [...input.evidence ?? []],
+      status: "observed",
+      data: input.data ? cloneData2(input.data) : void 0
+    };
+    this.events.push(event);
+    this.trim(this.events);
+    this.correlate(event);
+    return cloneEvent(event);
+  }
+  markSuspicious(eventId, evidence) {
+    const event = this.requireEvent(eventId);
+    event.status = "suspicious";
+    if (!event.evidence.includes(evidence)) event.evidence.push(evidence);
+    return cloneEvent(event);
+  }
+  confirm(eventId, evidence) {
+    const event = this.requireEvent(eventId);
+    event.status = "confirmed";
+    if (!event.evidence.includes(evidence)) event.evidence.push(evidence);
+    return cloneEvent(event);
+  }
+  resolve(eventId) {
+    const event = this.requireEvent(eventId);
+    event.status = "resolved";
+    return cloneEvent(event);
+  }
+  listEvents(filter = {}) {
+    return this.events.filter(
+      (event) => (!filter.category || event.category === filter.category) && (!filter.service || event.service === filter.service) && (!filter.severity || event.severity === filter.severity) && (!filter.status || event.status === filter.status) && (!filter.correlationId || event.correlationId === filter.correlationId)
+    ).map(cloneEvent);
+  }
+  listAlerts() {
+    return this.alerts.map((alert) => ({
+      ...alert,
+      eventIds: [...alert.eventIds]
+    }));
+  }
+  acknowledge(alertId) {
+    const alert = this.alerts.find((entry) => entry.alertId === alertId);
+    if (!alert) throw new Error(`Unknown security alert: ${alertId}`);
+    alert.status = "acknowledged";
+  }
+  closeAlert(alertId) {
+    const alert = this.alerts.find((entry) => entry.alertId === alertId);
+    if (!alert) throw new Error(`Unknown security alert: ${alertId}`);
+    alert.status = "closed";
+  }
+  getStatus() {
+    return {
+      eventCount: this.events.length,
+      openAlertCount: this.alerts.filter((alert) => alert.status !== "closed").length,
+      categories: [...new Set(this.events.map((event) => event.category))]
+    };
+  }
+  clear() {
+    this.events.length = 0;
+    this.alerts.length = 0;
+  }
+  correlate(event) {
+    const related = this.events.filter(
+      (candidate) => event.correlationId && candidate.correlationId === event.correlationId || candidate.service === event.service && Math.abs(candidate.at - event.at) <= 3e4
+    );
+    const hasConfirmedSignal = related.some(
+      (candidate) => candidate.status === "confirmed"
+    );
+    const shouldAlert = event.severity === "high" || event.severity === "critical" || related.filter((candidate) => candidate.category === event.category).length >= 3;
+    if (!shouldAlert) return;
+    const code = hasConfirmedSignal ? "confirmed_security_incident" : `correlated_${event.category}`;
+    const existing = this.alerts.find(
+      (alert2) => alert2.status !== "closed" && alert2.code === code && alert2.correlationId === event.correlationId
+    );
+    if (existing) {
+      for (const candidate of related) {
+        if (!existing.eventIds.includes(candidate.eventId))
+          existing.eventIds.push(candidate.eventId);
+      }
+      return;
+    }
+    const alert = {
+      alertId: `alert_${Random.id(12)}`,
+      code,
+      severity: event.severity,
+      message: `Security correlation detected for ${event.service}: ${event.summary}`,
+      correlationId: event.correlationId,
+      eventIds: related.map((candidate) => candidate.eventId),
+      status: "open",
+      createdAt: this.now()
+    };
+    this.alerts.push(alert);
+    this.trim(this.alerts);
+    this.onAlert?.({ ...alert, eventIds: [...alert.eventIds] });
+  }
+  requireEvent(eventId) {
+    const event = this.events.find((entry) => entry.eventId === eventId);
+    if (!event) throw new Error(`Unknown security event: ${eventId}`);
+    return event;
+  }
+  trim(items) {
+    if (items.length > this.maxEntries)
+      items.splice(0, items.length - this.maxEntries);
+  }
+};
+function cloneEvent(event) {
+  return {
+    ...event,
+    evidence: [...event.evidence],
+    data: event.data ? cloneData2(event.data) : void 0
+  };
+}
+function cloneData2(data) {
+  return JSON.parse(JSON.stringify(data));
+}
+
 // src/core/webhooks.ts
 async function signWebhook(payload, secret) {
   if (globalThis.crypto?.subtle) {
@@ -1666,6 +2748,7 @@ var SERVICE_DEFINITIONS = [
     ["gateway"]
   )
 ];
+var SECURITY_LIFECYCLE_JOB = "hackpay.security.lifecycle";
 function service(serviceId, hostname, ip, zone, isPublic, dependencies, allowedCallers) {
   return {
     serviceId,
@@ -1682,7 +2765,7 @@ function service(serviceId, hostname, ip, zone, isPublic, dependencies, allowedC
     allowedCallers
   };
 }
-var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
+var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
   constructor() {
     super(...arguments);
     __publicField(this, "paymentServerIp", "10.77.0.10");
@@ -1690,6 +2773,7 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     __publicField(this, "unsubscribeBankTransfer");
     __publicField(this, "unsubscribeTelemetry", []);
     __publicField(this, "unsubscribeInternal", []);
+    __publicField(this, "security");
   }
   OnModPackageLoaded() {
     const backend = new OfflineBackend();
@@ -1708,7 +2792,76 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     const extensions = new ExtensionHost();
     extensions.register(createTransactionLabExtension());
     const service2 = new PaymentService(backend, () => Date.now(), extensions);
-    const monitor = new SecurityMonitor(extensions);
+    const identities = new IdentityService(() => import_hackhub_content_sdk2.Time.now());
+    identities.register({
+      identityId: "player-demo",
+      kind: "player",
+      displayName: "Demo Player",
+      permissions: ["payment:authorize"],
+      zone: "PUBLIC_EDGE"
+    });
+    identities.register({
+      identityId: "admin.local",
+      kind: "administrator",
+      displayName: "Local HackPay Administrator",
+      roles: ["security-admin"],
+      zone: "CRITICAL_INFRASTRUCTURE"
+    });
+    identities.register({
+      identityId: "analyst.local",
+      kind: "employee",
+      displayName: "Security Operations Analyst",
+      roles: ["security-analyst"],
+      zone: "INTERNAL_SERVICES"
+    });
+    for (const definition of SERVICE_DEFINITIONS) {
+      identities.register({
+        identityId: `svc.${definition.serviceId}`,
+        kind: "service",
+        displayName: `HackPay ${definition.serviceId} service`,
+        roles: definition.serviceId === "gateway" ? ["gateway"] : definition.serviceId === "risk" ? ["risk"] : definition.serviceId === "ledger" ? ["ledger"] : definition.serviceId === "settlement" ? ["settlement"] : [],
+        zone: definition.zone
+      });
+    }
+    const policies = new SecurityPolicyEngine(() => import_hackhub_content_sdk2.Time.now());
+    const nativeFirewall = createHackHubNativeFirewallAdapter();
+    const firewall = new LogicalFirewall(policies, nativeFirewall);
+    firewall.installDefaultPolicies();
+    let incidents;
+    const soc = new SecurityOperationsCenter(
+      () => import_hackhub_content_sdk2.Time.now(),
+      (alert) => {
+        const event = soc.listEvents().find((candidate) => candidate.eventId === alert.eventIds[0]);
+        if (event) {
+          incidents.open({
+            title: alert.message,
+            severity: alert.severity,
+            service: event.service,
+            zone: event.zone,
+            correlationId: alert.correlationId,
+            evidenceIds: alert.eventIds
+          });
+        }
+      }
+    );
+    incidents = new IncidentResponseService(() => import_hackhub_content_sdk2.Time.now(), {
+      quarantine: (serviceId) => firewall.quarantine(serviceId),
+      release: (serviceId) => firewall.release(serviceId),
+      revokeSessions: (identityId) => identities.revokeIdentity(identityId),
+      rotateKeys: (identityId) => identities.rotateKey(identityId)
+    });
+    const forensics = new ForensicsService(() => import_hackhub_content_sdk2.Time.now());
+    const lifecycle = new SecurityLifecycle(() => import_hackhub_content_sdk2.Time.now(), soc);
+    this.security = new SecurityControlPlane(
+      identities,
+      policies,
+      firewall,
+      soc,
+      forensics,
+      incidents,
+      lifecycle
+    );
+    const monitor = new SecurityMonitor(extensions, soc);
     const scenarios = new ScenarioEngine();
     const serviceTokens = new Map(
       SERVICE_DEFINITIONS.map((definition) => [
@@ -1718,10 +2871,11 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     );
     const mesh = new ServiceMesh(
       {
-        fetch: (url, init) => import_hackhub_content_sdk.Http.fetch(url, init)
+        fetch: (url, init) => import_hackhub_content_sdk2.Http.fetch(url, init)
       },
       () => Date.now(),
-      serviceTokens
+      serviceTokens,
+      firewall
     );
     for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
     const demoMerchant = service2.registerMerchant({
@@ -1729,26 +2883,34 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
       settlementAccountId: "merchant-demo",
       webhookUrl: "https://shop-demo.test/webhooks/hackpay"
     });
+    identities.register({
+      identityId: `merchant.${demoMerchant.merchantId}`,
+      kind: "merchant",
+      displayName: demoMerchant.name,
+      permissions: ["payment:create", "payment:read"],
+      zone: "PUBLIC_EDGE"
+    });
     const api = new HackPayApi(
       service2,
       "hackpay-local-admin",
       monitor,
       scenarios,
-      mesh
+      mesh,
+      this.security
     );
-    import_hackhub_content_sdk.Http.registerHost("hackpay.test", this.createGateway(api));
-    import_hackhub_content_sdk.Http.registerHost("gateway.hackpay.test", this.createGateway(api));
+    import_hackhub_content_sdk2.Http.registerHost("hackpay.test", this.createGateway(api));
+    import_hackhub_content_sdk2.Http.registerHost("gateway.hackpay.test", this.createGateway(api));
     for (const definition of SERVICE_DEFINITIONS.slice(1)) {
-      import_hackhub_content_sdk.Http.registerHost(
+      import_hackhub_content_sdk2.Http.registerHost(
         definition.hostname,
         this.createInternalService(
           definition,
-          serviceTokens.get(definition.serviceId)
+          () => serviceTokens.get(definition.serviceId)
         )
       );
       this.ensureNetworkHost(definition.ip, definition.hostname);
     }
-    import_hackhub_content_sdk.Http.registerHost(
+    import_hackhub_content_sdk2.Http.registerHost(
       "shop-demo.test",
       this.createDemoShop(
         demoMerchant.apiKey,
@@ -1790,68 +2952,123 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
         );
       })
     ];
-    this.unsubscribeBankTransfer = import_hackhub_content_sdk.Events.on("Bank.Transfer", (transfer) => {
+    this.unsubscribeBankTransfer = import_hackhub_content_sdk2.Events.on("Bank.Transfer", (transfer) => {
       monitor.observeBankTransfer(transfer);
     });
     this.unsubscribeTelemetry = [
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Http.Request",
         (request) => monitor.observeHttpRequest(request)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Http.Response",
         (transaction) => monitor.observeHttpResponse(transaction)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Http.Intercepted",
         (request) => monitor.observeHttpIntercepted(request)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "NetworkPacketTransfer",
         (packet) => monitor.observeNetworkPacket(packet)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Database.Connected",
         (connection) => monitor.observeDatabaseConnected(connection)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Database.DataUpdate",
         (change) => monitor.observeDatabaseChanged(change)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Wireshark.Started",
         (data) => monitor.observeWiresharkStarted(data)
       ),
-      import_hackhub_content_sdk.Events.on(
+      import_hackhub_content_sdk2.Events.on(
         "Wireshark.Stopped",
         (data) => monitor.observeWiresharkStopped(data)
       )
     ];
-    import_hackhub_content_sdk.UI.toast("HackPay offline backend ready at hackpay.test", "success");
+    import_hackhub_content_sdk2.Scheduler.register(
+      SECURITY_LIFECYCLE_JOB,
+      ({ runId }) => {
+        const results = lifecycle.runChecks({
+          serviceCount: mesh.getTopology().length,
+          policyVersion: policies.getVersion(),
+          quarantinedCount: firewall.listQuarantined().length,
+          ledgerBalanced: backend.getLedgerTransactions().every(
+            (transaction) => transaction.postings.reduce(
+              (total, posting) => total + (posting.direction === "debit" ? posting.amount : -posting.amount),
+              0
+            ) === 0
+          )
+        });
+        monitor.record(
+          "security.scenario",
+          "Scheduled security lifecycle check completed",
+          {
+            runId,
+            results
+          }
+        );
+        import_hackhub_content_sdk2.Scheduler.schedule(
+          SECURITY_LIFECYCLE_JOB,
+          { runId: `run_${Random.id(10)}` },
+          { days: 1 },
+          "hackpay.security.lifecycle.next"
+        );
+      }
+    );
+    import_hackhub_content_sdk2.Scheduler.schedule(
+      SECURITY_LIFECYCLE_JOB,
+      { runId: `run_${Random.id(10)}` },
+      { days: 1 },
+      "hackpay.security.lifecycle.next"
+    );
+    import_hackhub_content_sdk2.UI.toast("HackPay offline backend ready at hackpay.test", "success");
   }
   OnModPackageUnloaded() {
     this.unsubscribeBankTransfer?.();
     for (const unsubscribe of this.unsubscribeTelemetry) unsubscribe();
     for (const unsubscribe of this.unsubscribeInternal) unsubscribe();
+    import_hackhub_content_sdk2.Scheduler.unregister(SECURITY_LIFECYCLE_JOB);
     this.unsubscribeTelemetry = [];
     this.unsubscribeInternal = [];
-    import_hackhub_content_sdk.Http.unregisterHost("hackpay.test");
-    import_hackhub_content_sdk.Http.unregisterHost("gateway.hackpay.test");
-    import_hackhub_content_sdk.Http.unregisterHost("shop-demo.test");
+    import_hackhub_content_sdk2.Http.unregisterHost("hackpay.test");
+    import_hackhub_content_sdk2.Http.unregisterHost("gateway.hackpay.test");
+    import_hackhub_content_sdk2.Http.unregisterHost("shop-demo.test");
     for (const definition of SERVICE_DEFINITIONS.slice(1)) {
-      import_hackhub_content_sdk.Http.unregisterHost(definition.hostname);
-      import_hackhub_content_sdk.Network.removeDomain(definition.hostname);
+      import_hackhub_content_sdk2.Http.unregisterHost(definition.hostname);
+      import_hackhub_content_sdk2.Network.removeDomain(definition.hostname);
     }
-    import_hackhub_content_sdk.Network.removeDomain("hackpay.test");
-    import_hackhub_content_sdk.Network.removeDomain("gateway.hackpay.test");
-    import_hackhub_content_sdk.Network.removeDomain("shop-demo.test");
+    import_hackhub_content_sdk2.Network.removeDomain("hackpay.test");
+    import_hackhub_content_sdk2.Network.removeDomain("gateway.hackpay.test");
+    import_hackhub_content_sdk2.Network.removeDomain("shop-demo.test");
+    this.security = void 0;
   }
   ensurePaymentNetwork() {
     this.ensureNetworkHost(this.paymentServerIp, "hackpay.test");
     this.ensureNetworkHost(this.paymentServerIp, "gateway.hackpay.test");
+    this.ensureNativeHttpReachability(this.paymentServerIp);
+  }
+  ensureNativeHttpReachability(ip) {
+    const firewall = this.security?.firewall;
+    if (!firewall) return;
+    const native = firewall.inspectNative(ip);
+    if (!native.available) return;
+    for (const port of [80, 443]) {
+      if (!native.rules.some((rule) => rule.port === port && rule.allowed)) {
+        firewall.syncNativeRule(ip, {
+          allowed: true,
+          port,
+          source: "*",
+          locked: true
+        });
+      }
+    }
   }
   createGateway(api) {
-    return import_hackhub_content_sdk.Http.createServer({
+    return import_hackhub_content_sdk2.Http.createServer({
       routes: [
         {
           path: "*",
@@ -1863,27 +3080,27 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
               headers: request.headers,
               body: request.body
             });
-            return import_hackhub_content_sdk.Http.json(response.body, response.status);
+            return import_hackhub_content_sdk2.Http.json(response.body, response.status);
           }
         }
       ]
     });
   }
-  createInternalService(definition, serviceToken) {
-    const isAuthorized = (request) => request.headers["x-hackpay-service-token"] === serviceToken && definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
-    return import_hackhub_content_sdk.Http.createServer({
+  createInternalService(definition, getServiceToken) {
+    const isAuthorized = (request) => request.headers["x-hackpay-service-token"] === getServiceToken() && definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
+    return import_hackhub_content_sdk2.Http.createServer({
       routes: [
         {
           path: "/internal/health",
           method: "GET",
           handler: (request) => {
             if (!isAuthorized(request)) {
-              return import_hackhub_content_sdk.Http.json(
+              return import_hackhub_content_sdk2.Http.json(
                 { error: "internal service authentication required" },
                 403
               );
             }
-            return import_hackhub_content_sdk.Http.json({
+            return import_hackhub_content_sdk2.Http.json({
               service: definition.serviceId,
               status: "online",
               version: definition.version,
@@ -1896,12 +3113,12 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
           method: "POST",
           handler: (request) => {
             if (!isAuthorized(request)) {
-              return import_hackhub_content_sdk.Http.json(
+              return import_hackhub_content_sdk2.Http.json(
                 { error: "internal service authentication required" },
                 403
               );
             }
-            return import_hackhub_content_sdk.Http.json({
+            return import_hackhub_content_sdk2.Http.json({
               approved: true,
               service: definition.serviceId,
               version: definition.version,
@@ -1913,10 +3130,10 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
     });
   }
   ensureNetworkHost(ip, domain) {
-    if (!import_hackhub_content_sdk.Network.getSubnet(ip)) {
-      import_hackhub_content_sdk.Network.createSubnetNetwork({
+    if (!import_hackhub_content_sdk2.Network.getSubnet(ip)) {
+      import_hackhub_content_sdk2.Network.createSubnetNetwork({
         ip,
-        type: import_hackhub_content_sdk.NetworkDeviceType.Device,
+        type: import_hackhub_content_sdk2.NetworkDeviceType.Device,
         users: [],
         domain: { name: domain },
         ports: [
@@ -1925,16 +3142,16 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
         ]
       });
     }
-    import_hackhub_content_sdk.Network.registerDomain(domain, ip);
+    import_hackhub_content_sdk2.Network.registerDomain(domain, ip);
   }
   createDemoShop(merchantApiKey, webhookSecret, monitor) {
     const orders = /* @__PURE__ */ new Map();
-    return import_hackhub_content_sdk.Http.createServer({
+    return import_hackhub_content_sdk2.Http.createServer({
       routes: [
         {
           path: "/",
           method: "GET",
-          handler: () => import_hackhub_content_sdk.Http.html(
+          handler: () => import_hackhub_content_sdk2.Http.html(
             "<h1>Demo Shop</h1><p>HackPay checkout is available at <code>/api/checkout</code>.</p>"
           )
         },
@@ -1980,7 +3197,7 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
         {
           path: "/api/orders/:id",
           method: "GET",
-          handler: (_request, context) => import_hackhub_content_sdk.Http.json(orders.get(context.params.id) ?? { status: "unknown" })
+          handler: (_request, context) => import_hackhub_content_sdk2.Http.json(orders.get(context.params.id) ?? { status: "unknown" })
         },
         {
           path: "/api/orders/:id/capture",
@@ -1988,14 +3205,14 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
           handler: async (_request, context) => {
             const order = orders.get(context.params.id);
             if (!order) {
-              return import_hackhub_content_sdk.Http.json(
+              return import_hackhub_content_sdk2.Http.json(
                 { success: false, error: "Order not found" },
                 404
               );
             }
             const checkout = order?.checkout;
             if (!checkout?.checkout_id) {
-              return import_hackhub_content_sdk.Http.json(
+              return import_hackhub_content_sdk2.Http.json(
                 { success: false, error: "Order not found" },
                 404
               );
@@ -2032,7 +3249,7 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
               valid ? "Demo Shop accepted a signed HackPay webhook" : "Demo Shop rejected an invalid HackPay webhook",
               { valid, body }
             );
-            return import_hackhub_content_sdk.Http.json(
+            return import_hackhub_content_sdk2.Http.json(
               valid ? { received: true } : { received: false, error: "Invalid signature" },
               valid ? 200 : 401
             );
@@ -2048,7 +3265,7 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
       delivered_at: Date.now()
     });
     const signature = await signWebhook(payload, secret);
-    const response = await import_hackhub_content_sdk.Http.fetch(url, {
+    const response = await import_hackhub_content_sdk2.Http.fetch(url, {
       method: "POST",
       origin: "server",
       headers: {
@@ -2080,7 +3297,7 @@ var HackPayMod = class extends import_hackhub_content_sdk.Bootstrap {
   }
 };
 HackPayMod = __decorateClass([
-  import_hackhub_content_sdk.RegisterModPackage
+  import_hackhub_content_sdk2.RegisterModPackage
 ], HackPayMod);
 function parseJson(value) {
   try {

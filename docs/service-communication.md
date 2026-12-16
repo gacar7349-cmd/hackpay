@@ -15,6 +15,8 @@ The request carries these headers between services:
 
 ```text
 x-hackpay-correlation-id
+x-hackpay-operation-id
+x-hackpay-attempt
 x-hackpay-source
 x-hackpay-target
 ```
@@ -23,6 +25,10 @@ The body sent to internal demo handlers contains the operation and only the
 minimal routing identifiers needed for the simulation. It does not contain
 API keys or the full buyer identity. `ServiceMesh` records the target, path,
 attempt, status and timestamp in a bounded exchange list.
+
+Retries keep the same operation and correlation ID but increment the attempt
+header. An authoritative service can therefore make its internal side effects
+idempotent without treating a retry as a second payment.
 
 ## Failure behavior
 

@@ -4,6 +4,11 @@ import type {
   SecurityAlert,
 } from "./extensions.js";
 import { Random } from "./random.js";
+import type {
+  SecurityEventCategory,
+  SecurityOperationsCenter,
+  SecuritySeverity,
+} from "../security/siem.js";
 
 export type AuditKind =
   | "http.request"
@@ -30,7 +35,10 @@ export class SecurityMonitor {
   private readonly alerts: SecurityAlert[] = [];
   private readonly maxEntries = 250;
 
-  constructor(private readonly extensions: ExtensionHost) {}
+  constructor(
+    private readonly extensions: ExtensionHost,
+    private readonly soc?: SecurityOperationsCenter,
+  ) {}
 
   record(kind: AuditKind, summary: string, data?: unknown): AuditEvent {
     const event: AuditEvent = {
@@ -42,6 +50,22 @@ export class SecurityMonitor {
     };
     this.events.push(event);
     this.trim(this.events);
+    const details = asRecord(event.data);
+    this.soc?.ingest({
+      category: auditCategory(kind),
+      severity: auditSeverity(kind),
+      service:
+        readString(details, "service") ??
+        readString(details, "target") ??
+        "unknown",
+      zone: readZone(details.zone),
+      summary,
+      correlationId:
+        readString(details, "correlationId") ??
+        readString(details, "correlation_id"),
+      data: details,
+      at: event.at,
+    });
     return { ...event };
   }
 
@@ -113,12 +137,6 @@ export class SecurityMonitor {
 
   observeWiresharkStarted(data: unknown): void {
     this.record("wireshark.started", "Wireshark capture started", data);
-    this.alert({
-      code: "wireshark_capture_started",
-      message:
-        "A player started packet capture near the payment infrastructure",
-      severity: "medium",
-    });
   }
 
   observeWiresharkStopped(data: unknown): void {
@@ -172,4 +190,47 @@ function safeData(value: unknown): unknown {
   } catch {
     return String(value);
   }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function readString(
+  value: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  return typeof value[key] === "string" ? value[key] : undefined;
+}
+
+function readZone(value: unknown): import("./scenario-engine.js").SecurityZone {
+  const zones = [
+    "PUBLIC_EDGE",
+    "DMZ",
+    "APPLICATION",
+    "INTERNAL_SERVICES",
+    "RESTRICTED_FINANCIAL",
+    "CRITICAL_INFRASTRUCTURE",
+  ] as const;
+  return zones.includes(value as (typeof zones)[number])
+    ? (value as (typeof zones)[number])
+    : "PUBLIC_EDGE";
+}
+
+function auditCategory(kind: AuditKind): SecurityEventCategory {
+  if (kind === "http.intercepted") return "policy_violation";
+  if (kind === "network.packet" || kind.startsWith("wireshark."))
+    return "network_observation";
+  if (kind === "bank.transfer" || kind.startsWith("database."))
+    return "ledger_reconciliation";
+  if (kind === "security.scenario") return "scenario";
+  return "native_event";
+}
+
+function auditSeverity(kind: AuditKind): SecuritySeverity {
+  if (kind === "http.intercepted" || kind === "database.changed") return "high";
+  if (kind === "bank.transfer") return "low";
+  return "low";
 }

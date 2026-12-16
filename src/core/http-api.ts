@@ -3,6 +3,7 @@ import type { ScenarioEngine } from "./scenario-engine.js";
 import { ServiceMesh, ServiceUnavailableError } from "./service-mesh.js";
 import type { SecurityMonitor } from "./security-monitor.js";
 import type { ApiRequest, ApiResponse } from "./types.js";
+import type { SecurityControlPlane } from "../security/control-plane.js";
 
 export class HackPayApi {
   constructor(
@@ -11,6 +12,7 @@ export class HackPayApi {
     private readonly monitor?: SecurityMonitor,
     private readonly scenarios?: ScenarioEngine,
     private readonly mesh?: ServiceMesh,
+    private readonly security?: SecurityControlPlane,
   ) {}
 
   async handle(request: ApiRequest): Promise<ApiResponse> {
@@ -70,6 +72,170 @@ export class HackPayApi {
         return this.ok({
           success: true,
           exchanges: this.mesh?.getExchanges() ?? [],
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/status") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          security: this.requireSecurity().getStatus(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/events") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          events: this.requireSecurity().soc.listEvents({
+            category: query.category as never,
+            service: query.service,
+            severity: query.severity as never,
+            status: query.status as never,
+            correlationId: query.correlation_id,
+          }),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/alerts") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          alerts: this.requireSecurity().soc.listAlerts(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/incidents") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          incidents: this.requireSecurity().incidents.list(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/forensics/cases") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          cases: this.requireSecurity().forensics.listCases(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/policies") {
+        this.requireAdmin(request);
+        const security = this.requireSecurity();
+        return this.ok({
+          success: true,
+          version: security.policies.getVersion(),
+          rules: security.policies.list(),
+          changes: security.policies.getChanges(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/firewall") {
+        this.requireAdmin(request);
+        const security = this.requireSecurity();
+        return this.ok({
+          success: true,
+          status: security.firewall.getStatus(),
+          quarantined: security.firewall.listQuarantined(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/security/identities") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          identities: this.requireSecurity().identities.list(),
+        });
+      }
+
+      const incidentAction = match(
+        path,
+        /^\/v1\/security\/incidents\/([^/]+)\/transition$/,
+      );
+      if (request.method === "POST" && incidentAction) {
+        this.requireAdmin(request);
+        const state = stringField(
+          body,
+          "state",
+        ) as import("../security/incident-response.js").IncidentStatus;
+        const incident = this.requireSecurity().incidents.transition(
+          incidentAction[0],
+          state,
+          stringField(body, "action", false),
+        );
+        return this.ok({ success: true, incident });
+      }
+
+      const sessionAction = match(
+        path,
+        /^\/v1\/security\/sessions\/([^/]+)\/revoke$/,
+      );
+      if (request.method === "POST" && sessionAction) {
+        this.requireAdmin(request);
+        this.requireSecurity().identities.revokeSession(sessionAction[0]);
+        return this.ok({
+          success: true,
+          session_id: sessionAction[0],
+          status: "revoked",
+        });
+      }
+
+      const identityAction = match(
+        path,
+        /^\/v1\/security\/identities\/([^/]+)\/rotate-key$/,
+      );
+      if (request.method === "POST" && identityAction) {
+        this.requireAdmin(request);
+        const version = this.requireSecurity().identities.rotateKey(
+          identityAction[0],
+        );
+        return this.ok({
+          success: true,
+          identity_id: identityAction[0],
+          key_version: version,
+        });
+      }
+
+      const serviceKeyAction = match(
+        path,
+        /^\/v1\/security\/services\/([^/]+)\/rotate-key$/,
+      );
+      if (request.method === "POST" && serviceKeyAction) {
+        this.requireAdmin(request);
+        if (!this.mesh) {
+          throw new PaymentError(
+            "security_not_configured",
+            "Service mesh is not configured",
+            503,
+          );
+        }
+        this.mesh.rotateServiceToken(serviceKeyAction[0]);
+        const identityId = `svc.${serviceKeyAction[0]}`;
+        const security = this.requireSecurity();
+        const keyVersion = security.identities.get(identityId)
+          ? security.identities.rotateKey(identityId)
+          : undefined;
+        return this.ok({
+          success: true,
+          service: serviceKeyAction[0],
+          status: "rotated",
+          key_version: keyVersion,
+        });
+      }
+
+      const quarantineAction = match(
+        path,
+        /^\/v1\/security\/services\/([^/]+)\/quarantine$/,
+      );
+      if (request.method === "POST" && quarantineAction) {
+        this.requireAdmin(request);
+        this.requireSecurity().firewall.quarantine(quarantineAction[0]);
+        return this.ok({
+          success: true,
+          service: quarantineAction[0],
+          status: "quarantined",
         });
       }
 
@@ -241,6 +407,17 @@ export class HackPayApi {
         401,
       );
     }
+  }
+
+  private requireSecurity(): SecurityControlPlane {
+    if (!this.security) {
+      throw new PaymentError(
+        "security_not_configured",
+        "Security control plane is not configured",
+        503,
+      );
+    }
+    return this.security;
   }
 
   private requireMerchant(request: ApiRequest) {

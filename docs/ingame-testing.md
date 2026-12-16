@@ -1,36 +1,102 @@
 # In-game testing checklist
 
-The automated suite validates the financial domain and service mesh without
-launching HackHub. The following checks require the installed game and should
-be recorded separately from `npm test`.
+The automated suite validates the financial domain and security control plane
+without launching HackHub. The following checks require the installed game and
+must be recorded separately from `npm test`.
 
-1. Copy the built contents of `dist/` into the game's
-   `mods/hackpay/` directory and start HackHub.
-2. Open RabbitOS and run:
+## 1. Install and health
 
-   ```text
-   curl http://hackpay.test/v1/health
-   curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/monitor/topology
-   ```
+Build the mod and copy every file from `dist/` to the folder whose name equals
+the manifest ID: `mods/hackpay/`. Start the game with the documented mod-dev
+option when debugging.
 
-   Expected local result: `backend: offline` and
-   `network: native-simulated`. The topology should list the ten provider
-   services.
+In RabbitOS:
 
-3. Use the existing merchant/payment curl flow from the README. Capture the
-   returned payment ID before calling confirm, capture and refund.
-4. In the native Wireshark app, clear the capture, start recording, create a
-   checkout through `shop-demo.test`, then stop recording. Check whether the
-   game build exposes source, target, HTTP method, timestamp and correlation
-   headers for the server-origin exchanges.
-5. In Borp Proxy, repeat the checkout request and verify which requests are
-   player-visible and which remain server-origin. Do not treat absence from a
-   proxy view as proof that the service did not run.
-6. Temporarily call an internal host from a disallowed service identity only
-   through the mesh test harness; it must be rejected before transport.
-7. Query `/v1/monitor/exchanges` and confirm that attempts and correlation IDs
-   are present while API keys and full financial payloads are absent.
+```text
+curl http://hackpay.test/v1/health
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/monitor/topology
+```
 
-The repository does not claim that these manual checks have passed until they
-are performed in the target game build. In particular, native Wireshark and
-Borp visibility depends on the game's current event and proxy behavior.
+Expected local result: `backend: offline`, `network: native-simulated`, and ten
+provider services in the topology. This is a manual check; the repository does
+not claim it passed automatically.
+
+## 2. DNS and ports
+
+```text
+nslookup hackpay.test
+nslookup gateway.hackpay.test
+nslookup auth.hackpay.test
+nmap 10.77.0.10
+nmap 10.77.0.21
+```
+
+Expected topology: `hackpay.test` and `gateway.hackpay.test` resolve to
+`10.77.0.10`; internal domains resolve to their documented addresses; HTTP
+and HTTPS are the intended application ports. Record the actual result because
+saved networks can outlive a mod build.
+
+## 3. Security control plane
+
+```text
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/status
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/policies
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/firewall
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/identities
+```
+
+The response must distinguish native firewall availability from logical policy
+state. API keys, runtime service tokens and ledger bodies must not appear.
+
+## 4. Payment and correlation
+
+Use the existing merchant/payment curl flow from the README. Preserve the
+returned payment ID before confirm, capture and refund. Then run:
+
+```text
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/monitor/exchanges
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/events
+```
+
+Confirm that the service exchanges carry a shared correlation ID across the
+flow, that retries have distinct attempt numbers, and that no API key or full
+financial payload is copied into the audit output. Stop the risk service in the
+test harness and verify that the payment endpoint returns `503` without
+creating or capturing a payment.
+
+## 5. Wireshark and Borp Proxy
+
+1. Clear the native Wireshark capture and start recording.
+2. Create a checkout through `shop-demo.test` and complete one payment.
+3. Stop recording and inspect source, destination, method, timestamp,
+   protocol, headers and correlation information.
+4. Repeat through Borp Proxy. Record which exchanges are player-visible and
+   which remain server-origin. Test interception, forwarding and dropping only
+   on a disposable payment.
+
+The official HTTP API distinguishes server-origin requests from requests a
+player can hold in an interception queue. The repository therefore records
+SDK events but does not claim a particular Wireshark/Borp row layout until this
+manual check is performed in the target game build.
+
+## 6. Incident and recovery
+
+```text
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/alerts
+curl -H "x-admin-key: hackpay-local-admin" http://hackpay.test/v1/security/incidents
+```
+
+For an existing deterministic incident, transition it with:
+
+```text
+curl -X POST http://hackpay.test/v1/security/incidents/INCIDENT_ID/transition \
+  -H "x-admin-key: hackpay-local-admin" \
+  -H "Content-Type: application/json" \
+  -d "{\"state\":\"TRIAGED\",\"action\":\"Analyst reviewed evidence\"}"
+```
+
+Continue through `INVESTIGATING`, `CONFIRMED`, `CONTAINED`, `REMEDIATING`,
+`RECOVERING`, `RESOLVED` and `CLOSED` only when each prerequisite is met.
+Verify that containment blocks the service in the logical mesh and recovery
+releases it. Do not claim that a native IDS, police case or Heat value changed;
+those require creator APIs and are not implemented here.

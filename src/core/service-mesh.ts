@@ -1,5 +1,6 @@
 import { Random } from "./random.js";
 import type { SecurityZone } from "./scenario-engine.js";
+import type { LogicalFirewall } from "../security/firewall.js";
 
 export type ServiceStatus = "online" | "degraded" | "maintenance" | "offline";
 export type ServiceHttpMethod =
@@ -72,6 +73,7 @@ export class ServiceMesh {
     private readonly client: ServiceHttpClient,
     private readonly now: () => number = () => Date.now(),
     private readonly serviceTokens: ReadonlyMap<string, string> = new Map(),
+    private readonly firewall?: LogicalFirewall,
   ) {}
 
   register(definition: ServiceDefinition): void {
@@ -115,6 +117,32 @@ export class ServiceMesh {
     const correlationId = input.correlationId ?? `corr_${Random.id(14)}`;
     this.assertReachable(source, target);
 
+    const policy = this.firewall?.evaluate({
+      serviceId: target.serviceId,
+      sourceZone: source.zone,
+      destinationZone: target.zone,
+      sourceService: source.serviceId,
+      destinationService: target.serviceId,
+      port: 443,
+      at: this.now(),
+    });
+    if (policy && !policy.allowed) {
+      this.record({
+        correlationId,
+        source: source.serviceId,
+        target: target.serviceId,
+        path: input.path,
+        attempt: 0,
+        status: "rejected",
+        at: this.now(),
+      });
+      throw new ServiceUnavailableError(
+        target.serviceId,
+        `Service policy denied ${source.serviceId} -> ${target.serviceId}: ${policy.reason}`,
+        "rejected",
+      );
+    }
+
     const status = this.statuses.get(target.serviceId);
     if (status === "offline" || status === "maintenance") {
       throw new ServiceUnavailableError(
@@ -135,6 +163,8 @@ export class ServiceMesh {
               headers: {
                 "content-type": "application/json",
                 "x-hackpay-correlation-id": correlationId,
+                "x-hackpay-operation-id": correlationId,
+                "x-hackpay-attempt": String(attempt),
                 "x-hackpay-source": source.serviceId,
                 "x-hackpay-target": target.serviceId,
                 ...(this.serviceTokens.has(target.serviceId)
@@ -224,6 +254,14 @@ export class ServiceMesh {
 
   clearExchanges(): void {
     this.exchanges.length = 0;
+  }
+
+  rotateServiceToken(serviceId: string): void {
+    this.requireDefinition(serviceId);
+    if (!(this.serviceTokens instanceof Map)) {
+      throw new Error("Service token store is not mutable");
+    }
+    this.serviceTokens.set(serviceId, Random.id(24));
   }
 
   private assertReachable(

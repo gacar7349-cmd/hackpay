@@ -3,16 +3,24 @@ import assert from "node:assert/strict";
 import {
   ExtensionHost,
   defineHackPayExtension,
-} from "../dist-test/extensions.js";
-import { HackPayApi } from "../dist-test/http-api.js";
-import { OfflineBackend } from "../dist-test/offline-backend.js";
-import { PaymentService } from "../dist-test/payment-service.js";
-import { SecurityMonitor } from "../dist-test/security-monitor.js";
-import { ScenarioEngine } from "../dist-test/scenario-engine.js";
+} from "../dist-test/core/extensions.js";
+import { HackPayApi } from "../dist-test/core/http-api.js";
+import { OfflineBackend } from "../dist-test/core/offline-backend.js";
+import { PaymentService } from "../dist-test/core/payment-service.js";
+import { SecurityMonitor } from "../dist-test/core/security-monitor.js";
+import { ScenarioEngine } from "../dist-test/core/scenario-engine.js";
 import {
   ServiceMesh,
   ServiceUnavailableError,
-} from "../dist-test/service-mesh.js";
+} from "../dist-test/core/service-mesh.js";
+import { ForensicsService } from "../dist-test/security/forensics.js";
+import { IdentityService } from "../dist-test/security/identity.js";
+import { IncidentResponseService } from "../dist-test/security/incident-response.js";
+import { LogicalFirewall } from "../dist-test/security/firewall.js";
+import { SecurityControlPlane } from "../dist-test/security/control-plane.js";
+import { SecurityLifecycle } from "../dist-test/security/security-lifecycle.js";
+import { SecurityOperationsCenter } from "../dist-test/security/siem.js";
+import { SecurityPolicyEngine } from "../dist-test/security/security-policy.js";
 
 function setup() {
   const backend = new OfflineBackend();
@@ -382,7 +390,7 @@ test("security monitoring records intercepted traffic and exposes it to admins",
 
   assert.equal(status.body.monitor.eventCount, 2);
   assert.equal(events.body.events.length, 2);
-  assert.equal(alerts.body.alerts.length, 2);
+  assert.equal(alerts.body.alerts.length, 1);
   assert.equal(alerts.body.alerts[0].code, "http_request_intercepted");
 });
 
@@ -451,7 +459,19 @@ test("service mesh correlates native-style calls and enforces service identity",
     "corr_test_1",
   );
   assert.equal(calls[0].init.headers["x-hackpay-service-token"], "auth-token");
+  assert.equal(calls[0].init.headers["x-hackpay-operation-id"], "corr_test_1");
+  assert.equal(calls[0].init.headers["x-hackpay-attempt"], "1");
   assert.equal(mesh.getExchanges()[0].target, "auth");
+  mesh.rotateServiceToken("auth");
+  await mesh.request({
+    source: "gateway",
+    target: "auth",
+    path: "/internal/check",
+  });
+  assert.notEqual(
+    calls[1].init.headers["x-hackpay-service-token"],
+    "auth-token",
+  );
   await assert.rejects(
     () =>
       mesh.request({ source: "auth", target: "auth", path: "/internal/check" }),
@@ -476,9 +496,11 @@ test("service mesh correlates native-style calls and enforces service identity",
 
 test("service mesh retries server errors and reports timeouts", async () => {
   let attempts = 0;
+  const attemptHeaders = [];
   const retryMesh = new ServiceMesh({
-    fetch: async () => {
+    fetch: async (_url, init) => {
       attempts += 1;
+      attemptHeaders.push(init.headers["x-hackpay-attempt"]);
       return attempts === 1
         ? { status: 503, body: "busy" }
         : { status: 200, body: "ok" };
@@ -492,6 +514,7 @@ test("service mesh retries server errors and reports timeouts", async () => {
     path: "/internal/risk",
   });
   assert.equal(attempts, 2);
+  assert.deepEqual(attemptHeaders, ["1", "2"]);
 
   const timeoutMesh = new ServiceMesh({
     fetch: async () => new Promise(() => {}),
@@ -628,4 +651,195 @@ test("a service outage fails closed before creating a payment", async () => {
   assert.equal(response.body.error.code, "service_unavailable");
   assert.equal(service.getPayment("pay_missing"), undefined);
   assert.equal(backend.getAccount("merchant").balance, 0);
+});
+
+test("IAM sessions expire, revoke and invalidate after key rotation", () => {
+  let now = 1_700_000_000_000;
+  const identities = new IdentityService(() => now);
+  identities.registerRole("merchant-operator", [
+    "payment:create",
+    "payment:read",
+  ]);
+  identities.register({
+    identityId: "merchant.demo",
+    kind: "merchant",
+    displayName: "Demo Merchant",
+    roles: ["merchant-operator"],
+    zone: "PUBLIC_EDGE",
+  });
+  const session = identities.createSession("merchant.demo", 1000);
+  assert.equal(
+    identities.authorize(session.sessionId, "payment:create").allowed,
+    true,
+  );
+  identities.rotateKey("merchant.demo");
+  assert.equal(
+    identities.authorize(session.sessionId, "payment:create").reason,
+    "key_rotated",
+  );
+
+  const second = identities.createSession("merchant.demo", 1000);
+  identities.revokeSession(second.sessionId);
+  assert.equal(
+    identities.authorize(second.sessionId, "payment:create").reason,
+    "session_revoked",
+  );
+  const third = identities.createSession("merchant.demo", 1000);
+  now += 1001;
+  assert.equal(
+    identities.authorize(third.sessionId, "payment:create").reason,
+    "session_expired",
+  );
+});
+
+test("logical firewall uses default deny, scoped rules and quarantine", () => {
+  const policies = new SecurityPolicyEngine(() => 1_700_000_000_000);
+  const firewall = new LogicalFirewall(policies);
+  firewall.installDefaultPolicies();
+  assert.equal(
+    firewall.evaluate({
+      serviceId: "auth",
+      sourceZone: "PUBLIC_EDGE",
+      destinationZone: "DMZ",
+      sourceService: "gateway",
+      destinationService: "auth",
+      port: 443,
+    }).allowed,
+    true,
+  );
+  assert.equal(
+    firewall.evaluate({
+      serviceId: "ledger",
+      sourceZone: "DMZ",
+      destinationZone: "RESTRICTED_FINANCIAL",
+      sourceService: "auth",
+      destinationService: "ledger",
+      port: 443,
+    }).reason,
+    "Default deny between service zones",
+  );
+  firewall.quarantine("auth");
+  assert.equal(
+    firewall.evaluate({
+      serviceId: "auth",
+      sourceZone: "PUBLIC_EDGE",
+      destinationZone: "DMZ",
+      sourceService: "gateway",
+      destinationService: "auth",
+      port: 443,
+    }).reason,
+    "service_quarantined",
+  );
+});
+
+test("SIEM correlates security evidence and incident response quarantines a service", () => {
+  let now = 1_700_000_000_000;
+  let quarantined = "";
+  const incidents = new IncidentResponseService(() => now, {
+    quarantine: (service) => {
+      quarantined = service;
+    },
+  });
+  let soc;
+  soc = new SecurityOperationsCenter(
+    () => now,
+    (alert) => {
+      const event = soc
+        .listEvents()
+        .find((candidate) => candidate.eventId === alert.eventIds[0]);
+      if (event) {
+        incidents.open({
+          title: alert.message,
+          severity: alert.severity,
+          service: event.service,
+          zone: event.zone,
+          correlationId: alert.correlationId,
+          evidenceIds: alert.eventIds,
+        });
+      }
+    },
+  );
+  const event = soc.ingest({
+    category: "policy_violation",
+    severity: "high",
+    service: "auth",
+    zone: "DMZ",
+    summary: "Unapproved service access",
+    correlationId: "corr_incident",
+  });
+  assert.equal(soc.listAlerts().length, 1);
+  assert.equal(incidents.list()[0].status, "DETECTED");
+  incidents.transition(incidents.list()[0].incidentId, "TRIAGED");
+  incidents.transition(incidents.list()[0].incidentId, "INVESTIGATING");
+  incidents.transition(
+    incidents.list()[0].incidentId,
+    "CONFIRMED",
+    "Evidence reviewed",
+  );
+  incidents.transition(incidents.list()[0].incidentId, "CONTAINED");
+  assert.equal(quarantined, "auth");
+
+  const forensics = new ForensicsService(() => now);
+  const forensicCase = forensics.createCase(
+    "Auth policy incident",
+    incidents.list()[0].incidentId,
+  );
+  forensics.addEvent(forensicCase.caseId, event);
+  assert.equal(forensics.verifyEvidence(forensicCase.caseId)[0].intact, true);
+});
+
+test("security admin endpoints expose bounded control-plane data", async () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const identities = new IdentityService(() => 1_700_000_000_000);
+  identities.register({
+    identityId: "admin.local",
+    kind: "administrator",
+    displayName: "Local Admin",
+    roles: ["security-admin"],
+    zone: "CRITICAL_INFRASTRUCTURE",
+  });
+  const policies = new SecurityPolicyEngine(() => 1_700_000_000_000);
+  const firewall = new LogicalFirewall(policies);
+  firewall.installDefaultPolicies();
+  const soc = new SecurityOperationsCenter(() => 1_700_000_000_000);
+  const forensics = new ForensicsService(() => 1_700_000_000_000);
+  const incidents = new IncidentResponseService(() => 1_700_000_000_000);
+  const lifecycle = new SecurityLifecycle(() => 1_700_000_000_000, soc);
+  const security = new SecurityControlPlane(
+    identities,
+    policies,
+    firewall,
+    soc,
+    forensics,
+    incidents,
+    lifecycle,
+  );
+  const api = new HackPayApi(
+    new PaymentService(backend),
+    "admin-test",
+    undefined,
+    undefined,
+    undefined,
+    security,
+  );
+  const status = await request(api, "GET", "/v1/security/status", undefined, {
+    "x-admin-key": "admin-test",
+  });
+  const policiesResponse = await request(
+    api,
+    "GET",
+    "/v1/security/policies",
+    undefined,
+    {
+      "x-admin-key": "admin-test",
+    },
+  );
+  assert.equal(status.status, 200);
+  assert.equal(policiesResponse.body.rules.length, 4);
 });

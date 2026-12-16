@@ -3,9 +3,9 @@
   "compilerOptions": {
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "rootDir": "src/core",
+    "rootDir": "src",
     "outDir": "dist-test",
     "noEmit": false
   },
-  "include": ["src/core/**/*.ts"]
+  "include": ["src/core/**/*.ts", "src/security/**/*.ts"]
 }

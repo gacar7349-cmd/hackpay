@@ -32,6 +32,14 @@ correlation IDs, capacity limits, timeouts and one retry for transient 5xx
 responses. The internal calls use the SDK's server-origin `Http.fetch`; they
 are simulated in the game and do not connect to an external server.
 
+Phase 3 adds a security control plane with IAM sessions, deterministic
+default-deny policies, logical quarantine, SIEM correlation, incident
+response, forensic evidence and one save-resilient daily security check. The
+native firewall bridge uses the official Network firewall functions only when
+the game reports a firewall for the target IP. IDS, IPS, SIEM, forensics and
+incident response remain local mod simulation until the creator exposes an
+authoritative security API.
+
 ## Local development
 
 ```bash
@@ -113,6 +121,15 @@ GET /v1/monitor/alerts
 GET /v1/monitor/scenarios
 GET /v1/monitor/topology
 GET /v1/monitor/exchanges
+GET /v1/security/status
+GET /v1/security/events
+GET /v1/security/alerts
+GET /v1/security/incidents
+GET /v1/security/policies
+GET /v1/security/firewall
+GET /v1/security/identities
+GET /v1/security/forensics/cases
+POST /v1/security/services/{id}/rotate-key
 ```
 
 Use the local admin header:
@@ -121,9 +138,10 @@ Use the local admin header:
 x-admin-key: hackpay-local-admin
 ```
 
-An intercepted request creates a security alert. A Wireshark start creates a
-packet-capture alert. These events are local gameplay telemetry and are kept
-in a bounded in-memory audit log so the simulation stays fast.
+An intercepted request creates a security alert. A Wireshark start is recorded
+as an observation and is not automatically an attack. These events are local
+gameplay telemetry and are kept in bounded in-memory logs so the simulation
+stays fast.
 
 Every new payment receives a variable attack opportunity. It can involve
 replay, amount tampering, a forged webhook, HTTP interception, credential
@@ -227,3 +245,16 @@ More network details and manual game checks are documented in
 [`docs/security-zones.md`](docs/security-zones.md),
 [`docs/ingame-testing.md`](docs/ingame-testing.md) and
 [`docs/multiplayer-integration.md`](docs/multiplayer-integration.md).
+
+The Phase 3 security model is documented in
+[`docs/security.md`](docs/security.md),
+[`docs/identity-management.md`](docs/identity-management.md),
+[`docs/firewall.md`](docs/firewall.md),
+[`docs/ids-ips.md`](docs/ids-ips.md),
+[`docs/siem.md`](docs/siem.md),
+[`docs/forensics.md`](docs/forensics.md),
+[`docs/incident-response.md`](docs/incident-response.md),
+[`docs/security-lifecycle.md`](docs/security-lifecycle.md),
+[`docs/native-game-integration.md`](docs/native-game-integration.md),
+[`docs/advanced-gameplay.md`](docs/advanced-gameplay.md) and
+[`docs/performance.md`](docs/performance.md).

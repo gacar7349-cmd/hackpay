@@ -5,6 +5,8 @@ import {
   Network,
   NetworkDeviceType,
   RegisterModPackage,
+  Scheduler,
+  Time,
   UI,
 } from "@hotbunny/hackhub-content-sdk";
 import { ExtensionHost } from "./core/extensions";
@@ -16,6 +18,15 @@ import { ScenarioEngine } from "./core/scenario-engine";
 import { Random } from "./core/random";
 import { ServiceMesh, type ServiceDefinition } from "./core/service-mesh";
 import type { SecurityZone } from "./core/scenario-engine";
+import { createHackHubNativeFirewallAdapter } from "./adapters/native-security";
+import { SecurityControlPlane } from "./security/control-plane";
+import { IdentityService } from "./security/identity";
+import { LogicalFirewall } from "./security/firewall";
+import { ForensicsService } from "./security/forensics";
+import { IncidentResponseService } from "./security/incident-response";
+import { SecurityLifecycle } from "./security/security-lifecycle";
+import { SecurityPolicyEngine } from "./security/security-policy";
+import { SecurityOperationsCenter } from "./security/siem";
 import { signWebhook, verifyWebhook } from "./core/webhooks";
 import { createTransactionLabExtension } from "./extensions/transaction-lab";
 
@@ -112,6 +123,8 @@ const SERVICE_DEFINITIONS: ServiceDefinition[] = [
   ),
 ];
 
+const SECURITY_LIFECYCLE_JOB = "hackpay.security.lifecycle";
+
 function service(
   serviceId: string,
   hostname: string,
@@ -144,6 +157,7 @@ export default class HackPayMod extends Bootstrap {
   private unsubscribeBankTransfer?: () => void;
   private unsubscribeTelemetry: Array<() => void> = [];
   private unsubscribeInternal: Array<() => void> = [];
+  private security?: SecurityControlPlane;
 
   OnModPackageLoaded(): void {
     const backend = new OfflineBackend();
@@ -164,7 +178,87 @@ export default class HackPayMod extends Bootstrap {
     extensions.register(createTransactionLabExtension());
 
     const service = new PaymentService(backend, () => Date.now(), extensions);
-    const monitor = new SecurityMonitor(extensions);
+    const identities = new IdentityService(() => Time.now());
+    identities.register({
+      identityId: "player-demo",
+      kind: "player",
+      displayName: "Demo Player",
+      permissions: ["payment:authorize"],
+      zone: "PUBLIC_EDGE",
+    });
+    identities.register({
+      identityId: "admin.local",
+      kind: "administrator",
+      displayName: "Local HackPay Administrator",
+      roles: ["security-admin"],
+      zone: "CRITICAL_INFRASTRUCTURE",
+    });
+    identities.register({
+      identityId: "analyst.local",
+      kind: "employee",
+      displayName: "Security Operations Analyst",
+      roles: ["security-analyst"],
+      zone: "INTERNAL_SERVICES",
+    });
+    for (const definition of SERVICE_DEFINITIONS) {
+      identities.register({
+        identityId: `svc.${definition.serviceId}`,
+        kind: "service",
+        displayName: `HackPay ${definition.serviceId} service`,
+        roles:
+          definition.serviceId === "gateway"
+            ? ["gateway"]
+            : definition.serviceId === "risk"
+              ? ["risk"]
+              : definition.serviceId === "ledger"
+                ? ["ledger"]
+                : definition.serviceId === "settlement"
+                  ? ["settlement"]
+                  : [],
+        zone: definition.zone,
+      });
+    }
+    const policies = new SecurityPolicyEngine(() => Time.now());
+    const nativeFirewall = createHackHubNativeFirewallAdapter();
+    const firewall = new LogicalFirewall(policies, nativeFirewall);
+    firewall.installDefaultPolicies();
+    let incidents: IncidentResponseService;
+    const soc = new SecurityOperationsCenter(
+      () => Time.now(),
+      (alert) => {
+        const event = soc
+          .listEvents()
+          .find((candidate) => candidate.eventId === alert.eventIds[0]);
+        if (event) {
+          incidents.open({
+            title: alert.message,
+            severity: alert.severity,
+            service: event.service,
+            zone: event.zone,
+            correlationId: alert.correlationId,
+            evidenceIds: alert.eventIds,
+          });
+        }
+      },
+    );
+    incidents = new IncidentResponseService(() => Time.now(), {
+      quarantine: (serviceId) => firewall.quarantine(serviceId),
+      release: (serviceId) => firewall.release(serviceId),
+      revokeSessions: (identityId) => identities.revokeIdentity(identityId),
+      rotateKeys: (identityId) => identities.rotateKey(identityId),
+    });
+    const forensics = new ForensicsService(() => Time.now());
+    const lifecycle = new SecurityLifecycle(() => Time.now(), soc);
+    this.security = new SecurityControlPlane(
+      identities,
+      policies,
+      firewall,
+      soc,
+      forensics,
+      incidents,
+      lifecycle,
+    );
+    const monitor = new SecurityMonitor(extensions, soc);
     const scenarios = new ScenarioEngine();
     const serviceTokens = new Map(
       SERVICE_DEFINITIONS.map((definition) => [
@@ -178,6 +272,7 @@ export default class HackPayMod extends Bootstrap {
       },
       () => Date.now(),
       serviceTokens,
+      firewall,
     );
     for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
     const demoMerchant = service.registerMerchant({
@@ -185,12 +280,20 @@ export default class HackPayMod extends Bootstrap {
       settlementAccountId: "merchant-demo",
       webhookUrl: "https://shop-demo.test/webhooks/hackpay",
     });
+    identities.register({
+      identityId: `merchant.${demoMerchant.merchantId}`,
+      kind: "merchant",
+      displayName: demoMerchant.name,
+      permissions: ["payment:create", "payment:read"],
+      zone: "PUBLIC_EDGE",
+    });
     const api = new HackPayApi(
       service,
       "hackpay-local-admin",
       monitor,
       scenarios,
       mesh,
+      this.security,
     );
 
     Http.registerHost("hackpay.test", this.createGateway(api));
@@ -198,8 +301,7 @@ export default class HackPayMod extends Bootstrap {
     for (const definition of SERVICE_DEFINITIONS.slice(1)) {
       Http.registerHost(
         definition.hostname,
-        this.createInternalService(
-          definition,
+        this.createInternalService(definition, () =>
           serviceTokens.get(definition.serviceId)!,
         ),
       );
@@ -280,6 +382,50 @@ export default class HackPayMod extends Bootstrap {
       ),
     ];
 
+    Scheduler.register<{ runId: string }>(
+      SECURITY_LIFECYCLE_JOB,
+      ({ runId }) => {
+        const results = lifecycle.runChecks({
+          serviceCount: mesh.getTopology().length,
+          policyVersion: policies.getVersion(),
+          quarantinedCount: firewall.listQuarantined().length,
+          ledgerBalanced: backend
+            .getLedgerTransactions()
+            .every(
+              (transaction) =>
+                transaction.postings.reduce(
+                  (total, posting) =>
+                    total +
+                    (posting.direction === "debit"
+                      ? posting.amount
+                      : -posting.amount),
+                  0,
+                ) === 0,
+            ),
+        });
+        monitor.record(
+          "security.scenario",
+          "Scheduled security lifecycle check completed",
+          {
+            runId,
+            results,
+          },
+        );
+        Scheduler.schedule(
+          SECURITY_LIFECYCLE_JOB,
+          { runId: `run_${Random.id(10)}` },
+          { days: 1 },
+          "hackpay.security.lifecycle.next",
+        );
+      },
+    );
+    Scheduler.schedule(
+      SECURITY_LIFECYCLE_JOB,
+      { runId: `run_${Random.id(10)}` },
+      { days: 1 },
+      "hackpay.security.lifecycle.next",
+    );
+
     UI.toast("HackPay offline backend ready at hackpay.test", "success");
   }
 
@@ -287,6 +433,7 @@ export default class HackPayMod extends Bootstrap {
     this.unsubscribeBankTransfer?.();
     for (const unsubscribe of this.unsubscribeTelemetry) unsubscribe();
     for (const unsubscribe of this.unsubscribeInternal) unsubscribe();
+    Scheduler.unregister(SECURITY_LIFECYCLE_JOB);
     this.unsubscribeTelemetry = [];
     this.unsubscribeInternal = [];
     Http.unregisterHost("hackpay.test");
@@ -299,11 +446,30 @@ export default class HackPayMod extends Bootstrap {
     Network.removeDomain("hackpay.test");
     Network.removeDomain("gateway.hackpay.test");
     Network.removeDomain("shop-demo.test");
+    this.security = undefined;
   }
 
   private ensurePaymentNetwork(): void {
     this.ensureNetworkHost(this.paymentServerIp, "hackpay.test");
     this.ensureNetworkHost(this.paymentServerIp, "gateway.hackpay.test");
+    this.ensureNativeHttpReachability(this.paymentServerIp);
+  }
+
+  private ensureNativeHttpReachability(ip: string): void {
+    const firewall = this.security?.firewall;
+    if (!firewall) return;
+    const native = firewall.inspectNative(ip);
+    if (!native.available) return;
+    for (const port of [80, 443]) {
+      if (!native.rules.some((rule) => rule.port === port && rule.allowed)) {
+        firewall.syncNativeRule(ip, {
+          allowed: true,
+          port,
+          source: "*",
+          locked: true,
+        });
+      }
+    }
   }
 
   private createGateway(api: HackPayApi) {
@@ -328,10 +494,10 @@ export default class HackPayMod extends Bootstrap {
 
   private createInternalService(
     definition: ServiceDefinition,
-    serviceToken: string,
+    getServiceToken: () => string,
   ) {
     const isAuthorized = (request: { headers: Record<string, string> }) =>
-      request.headers["x-hackpay-service-token"] === serviceToken &&
+      request.headers["x-hackpay-service-token"] === getServiceToken() &&
       definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
 
     return Http.createServer({
