@@ -1,0 +1,381 @@
+import { PaymentError, PaymentService } from "./payment-service.js";
+import type { ScenarioEngine } from "./scenario-engine.js";
+import type { SecurityMonitor } from "./security-monitor.js";
+import type { ApiRequest, ApiResponse } from "./types.js";
+
+export class HackPayApi {
+  constructor(
+    private readonly service: PaymentService,
+    private readonly adminKey: string,
+    private readonly monitor?: SecurityMonitor,
+    private readonly scenarios?: ScenarioEngine,
+  ) {}
+
+  async handle(request: ApiRequest): Promise<ApiResponse> {
+    try {
+      const { path, query } = parsePath(request.path);
+      const body = parseBody(request.body);
+
+      if (request.method === "GET" && path === "/v1/health") {
+        return this.ok({
+          service: "hackpay",
+          status: "online",
+          backend: "offline",
+          monitor: this.monitor ? "ready" : "disabled",
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/monitor/status") {
+        this.requireAdmin(request);
+        return this.ok({ success: true, monitor: this.monitor?.getStatus() });
+      }
+
+      if (request.method === "GET" && path === "/v1/monitor/events") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          events: this.monitor?.getEvents() ?? [],
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/monitor/alerts") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          alerts: this.monitor?.getAlerts() ?? [],
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/monitor/scenarios") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          scenarios: this.scenarios?.getAll() ?? [],
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/merchants") {
+        this.requireAdmin(request);
+        const merchant = this.service.registerMerchant({
+          name: stringField(body, "name"),
+          settlementAccountId: stringField(body, "settlement_account_id"),
+          webhookUrl: stringField(body, "webhook_url", false),
+        });
+        return {
+          status: 201,
+          body: { success: true, merchant: publicMerchant(merchant) },
+        };
+      }
+
+      if (request.method === "POST" && path === "/v1/checkout/sessions") {
+        const merchant = this.requireMerchant(request);
+        const session = this.service.createCheckoutSession({
+          merchantId: merchant.merchantId,
+          orderId: stringField(body, "order_id"),
+          amount: numberField(body, "amount"),
+          description: stringField(body, "description", false),
+          returnUrl: stringField(body, "return_url", false),
+          idempotencyKey: header(request, "idempotency-key"),
+        });
+        return {
+          status: 201,
+          body: { success: true, checkout: publicCheckout(session) },
+        };
+      }
+
+      const checkoutMatch = match(path, /^\/v1\/checkout\/sessions\/([^/]+)$/);
+      if (checkoutMatch && request.method === "GET") {
+        const session = this.service.getCheckoutSession(checkoutMatch[0]);
+        if (!session)
+          throw new PaymentError(
+            "not_found",
+            "Checkout session not found",
+            404,
+          );
+        this.requireCheckoutToken(request, session, query.checkout_token);
+        return this.ok({
+          success: true,
+          checkout: publicCheckout(session, true),
+        });
+      }
+
+      const checkoutAction = match(
+        path,
+        /^\/v1\/checkout\/sessions\/([^/]+)\/(confirm|capture)$/,
+      );
+      if (checkoutAction && request.method === "POST") {
+        const [sessionId, operation] = checkoutAction;
+        const session = this.service.getCheckoutSession(sessionId);
+        if (!session)
+          throw new PaymentError(
+            "not_found",
+            "Checkout session not found",
+            404,
+          );
+
+        if (operation === "confirm") {
+          this.requireCheckoutToken(request, session, query.checkout_token);
+          const checkout = this.service.authorizeCheckoutSession(
+            sessionId,
+            header(request, "x-checkout-token") ?? query.checkout_token ?? "",
+            stringField(body, "buyer_account_id"),
+          );
+          return this.ok({
+            success: true,
+            checkout: publicCheckout(checkout),
+          });
+        }
+
+        const merchant = this.requireMerchant(request);
+        this.requirePaymentOwner(session.merchantId, merchant.merchantId);
+        const payment = this.service.captureCheckoutSession(
+          sessionId,
+          merchant.merchantId,
+        );
+        return this.ok({ success: true, payment });
+      }
+
+      if (request.method === "POST" && path === "/v1/payments") {
+        const merchant = this.requireMerchant(request);
+        const payment = this.service.createPayment({
+          merchantId: merchant.merchantId,
+          orderId: stringField(body, "order_id"),
+          amount: numberField(body, "amount"),
+          description: stringField(body, "description", false),
+          idempotencyKey: header(request, "idempotency-key"),
+        });
+        return { status: 201, body: { success: true, payment } };
+      }
+
+      const paymentMatch = match(path, /^\/v1\/payments\/([^/]+)$/);
+      if (paymentMatch && request.method === "GET") {
+        const merchant = this.requireMerchant(request);
+        const payment = this.service.getPayment(paymentMatch[0]);
+        if (!payment)
+          throw new PaymentError("not_found", "Payment not found", 404);
+        this.requirePaymentOwner(payment.merchantId, merchant.merchantId);
+        return this.ok({ success: true, payment });
+      }
+
+      const action = match(
+        path,
+        /^\/v1\/payments\/([^/]+)\/(confirm|capture|refund)$/,
+      );
+      if (action && request.method === "POST") {
+        const merchant = this.requireMerchant(request);
+        const [id, operation] = action;
+        const existing = this.service.getPayment(id);
+        if (!existing)
+          throw new PaymentError("not_found", "Payment not found", 404);
+        this.requirePaymentOwner(existing.merchantId, merchant.merchantId);
+        let payment;
+        if (operation === "confirm") {
+          payment = this.service.confirmPayment(
+            id,
+            stringField(body, "buyer_account_id"),
+          );
+        } else if (operation === "capture") {
+          payment = this.service.capturePayment(id);
+        } else {
+          payment = this.service.refundPayment(id);
+        }
+        return this.ok({ success: true, payment });
+      }
+
+      return this.error(404, "not_found", "Endpoint not found");
+    } catch (error) {
+      if (error instanceof PaymentError) {
+        return this.error(error.status, error.code, error.message);
+      }
+      const message =
+        error instanceof Error ? error.message : "Unexpected error";
+      return this.error(500, "internal_error", message);
+    }
+  }
+
+  private requireAdmin(request: ApiRequest): void {
+    if (header(request, "x-admin-key") !== this.adminKey) {
+      throw new PaymentError(
+        "unauthorized",
+        "Admin authentication required",
+        401,
+      );
+    }
+  }
+
+  private requireMerchant(request: ApiRequest) {
+    const apiKey = header(request, "x-api-key") ?? bearerToken(request);
+    const merchant = apiKey
+      ? this.service.getMerchantByApiKey(apiKey)
+      : undefined;
+    if (!merchant)
+      throw new PaymentError(
+        "unauthorized",
+        "Merchant authentication required",
+        401,
+      );
+    return merchant;
+  }
+
+  private requirePaymentOwner(
+    paymentMerchantId: string,
+    authenticatedMerchantId: string,
+  ): void {
+    if (paymentMerchantId !== authenticatedMerchantId) {
+      throw new PaymentError(
+        "forbidden",
+        "Merchant does not own this payment",
+        403,
+      );
+    }
+  }
+
+  private requireCheckoutToken(
+    request: ApiRequest,
+    session: { checkoutToken: string },
+    queryToken?: string,
+  ): void {
+    const token = header(request, "x-checkout-token") ?? queryToken;
+    if (!token || token !== session.checkoutToken) {
+      throw new PaymentError(
+        "invalid_checkout_token",
+        "Checkout token is invalid",
+        401,
+      );
+    }
+  }
+
+  private ok(body: Record<string, unknown>): ApiResponse {
+    return { status: 200, body };
+  }
+
+  private error(status: number, code: string, message: string): ApiResponse {
+    return { status, body: { success: false, error: { code, message } } };
+  }
+}
+
+function parsePath(path: string): {
+  path: string;
+  query: Record<string, string>;
+} {
+  const [rawPath, rawQuery = ""] = path.split("?", 2);
+  const query: Record<string, string> = {};
+  for (const pair of rawQuery.split("&")) {
+    if (!pair) continue;
+    const [key, value = ""] = pair.split("=", 2);
+    query[decodeURIComponent(key)] = decodeURIComponent(value);
+  }
+  return {
+    path: rawPath.length > 1 ? rawPath.replace(/\/$/, "") : rawPath,
+    query,
+  };
+}
+
+function parseBody(raw?: string): Record<string, unknown> {
+  if (!raw?.trim()) return {};
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("JSON body must be an object");
+    }
+    return value as Record<string, unknown>;
+  } catch {
+    throw new PaymentError("invalid_json", "Request body must be valid JSON");
+  }
+}
+
+function stringField(
+  body: Record<string, unknown>,
+  key: string,
+  required = true,
+): string {
+  const value = body[key];
+  if (
+    (value !== undefined && typeof value !== "string") ||
+    (required && (typeof value !== "string" || !value.trim()))
+  ) {
+    throw new PaymentError("invalid_request", `${key} must be a string`);
+  }
+  return value as string;
+}
+
+function numberField(body: Record<string, unknown>, key: string): number {
+  const value = body[key];
+  if (typeof value !== "number")
+    throw new PaymentError("invalid_request", `${key} must be a number`);
+  return value;
+}
+
+function header(request: ApiRequest, name: string): string | undefined {
+  const headers = request.headers ?? {};
+  const key = Object.keys(headers).find(
+    (candidate) => candidate.toLowerCase() === name,
+  );
+  return key ? headers[key] : undefined;
+}
+
+function bearerToken(request: ApiRequest): string | undefined {
+  const authorization = header(request, "authorization");
+  return authorization?.startsWith("Bearer ")
+    ? authorization.slice(7)
+    : undefined;
+}
+
+function match(path: string, expression: RegExp): string[] | undefined {
+  const result = expression.exec(path);
+  return result ? result.slice(1) : undefined;
+}
+
+function publicMerchant(merchant: {
+  merchantId: string;
+  name: string;
+  apiKey: string;
+  createdAt: number;
+}) {
+  return {
+    merchant_id: merchant.merchantId,
+    name: merchant.name,
+    api_key: merchant.apiKey,
+    created_at: merchant.createdAt,
+  };
+}
+
+function publicCheckout(
+  session: {
+    sessionId: string;
+    paymentId: string;
+    merchantId: string;
+    orderId: string;
+    amount: number;
+    description: string;
+    checkoutToken: string;
+    returnUrl?: string;
+    status: string;
+    createdAt: number;
+    expiresAt: number;
+    authorizedAt?: number;
+    completedAt?: number;
+  },
+  includeToken = true,
+) {
+  return {
+    checkout_id: session.sessionId,
+    payment_id: session.paymentId,
+    merchant_id: session.merchantId,
+    order_id: session.orderId,
+    amount: session.amount,
+    description: session.description,
+    status: session.status,
+    return_url: session.returnUrl,
+    checkout_url: `https://hackpay.test/v1/checkout/sessions/${session.sessionId}${
+      includeToken
+        ? `?checkout_token=${encodeURIComponent(session.checkoutToken)}`
+        : ""
+    }`,
+    checkout_token: includeToken ? session.checkoutToken : undefined,
+    created_at: session.createdAt,
+    expires_at: session.expiresAt,
+    authorized_at: session.authorizedAt,
+    completed_at: session.completedAt,
+  };
+}

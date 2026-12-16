@@ -1,0 +1,19 @@
+{
+  "name": "hackpay",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:core": "tsc -p tsconfig.test.json",
+    "format": "prettier --write \"src/**/*.{ts,d.ts}\" \"tests/**/*.mjs\" \"scripts/**/*.mjs\" \"*.{json,md}\"",
+    "test": "npm run build:core && node --test tests/*.test.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@hotbunny/hackhub-content-sdk": "0.27.0",
+    "esbuild": "^0.25.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,195 @@
+# HackPay
+
+HackPay is an online-first payment gateway prototype for HackHub. The public API and transaction engine are designed for a future authoritative multiplayer backend, while the included `OfflineBackend` provides a local multi-account simulation for development and testing.
+
+## Current mode
+
+The mod currently starts with an offline backend and exposes the simulated host `hackpay.test` through the HackHub `Http` and `Network` APIs. It does not claim to provide multiplayer support until the game creator exposes an authoritative server-side adapter.
+
+Demo accounts:
+
+- `player-demo`: 10,000 credits
+- `merchant-demo`: 0 credits
+
+The offline build also starts two connected demo hosts:
+
+- `shop-demo.test`: a small merchant website that creates checkout sessions
+- `hackpay.test`: the payment provider and hosted checkout API
+
+The shop server calls HackPay over the simulated network with `Http.fetch`.
+That connection is visible in the in-game proxy and Wireshark like a real
+merchant-to-provider request.
+
+## Local development
+
+```bash
+npm install
+npm test
+npm run typecheck
+npm run build
+```
+
+`npm test` exercises merchant creation, idempotency, confirmation, capture, refund and authentication without launching HackHub.
+
+## Simple extensions
+
+Extensions are deliberately small. They do not need to create their own
+payment routes or change the transaction engine.
+
+```typescript
+import { defineHackPayExtension } from "./core/extensions.js";
+
+export const fraudMonitor = defineHackPayExtension(
+  "fraud-monitor",
+  (hackpay) => {
+    hackpay.on("payment.paid", ({ payment }) => {
+      console.log(`Payment completed: ${payment?.paymentId}`);
+    });
+
+    hackpay.registerCaptureRule(({ payment }) => {
+      if (payment.amount > 5_000) {
+        hackpay.security.alert({
+          code: "large_payment",
+          message: "Manual review required",
+          severity: "high",
+          paymentId: payment.paymentId,
+        });
+      }
+
+      // Optional gameplay rule: route a suspicious payment to escrow.
+      // The account must exist in the active backend.
+      if (payment.description.includes("test-redirect")) {
+        return { settlementAccountId: "security-escrow" };
+      }
+    });
+  },
+);
+```
+
+An extension can:
+
+- observe merchant and payment events,
+- block suspicious captures,
+- redirect a settlement to another test account,
+- report security alerts,
+- report detected attack scenarios,
+- add fraud, logging, loyalty or quest-specific behavior.
+
+The built-in `transaction-lab` extension demonstrates fraud monitoring without
+changing the public HTTP API.
+
+## Security monitoring
+
+HackPay also observes the simulated payment infrastructure through the
+official event system. It records HTTP requests and responses, intercepted or
+edited traffic, network packets, database activity, bank transfers and
+Wireshark sessions.
+
+Admin-only monitoring endpoints:
+
+```http
+GET /v1/monitor/status
+GET /v1/monitor/events
+GET /v1/monitor/alerts
+GET /v1/monitor/scenarios
+```
+
+Use the local admin header:
+
+```http
+x-admin-key: hackpay-local-admin
+```
+
+An intercepted request creates a security alert. A Wireshark start creates a
+packet-capture alert. These events are local gameplay telemetry and are kept
+in a bounded in-memory audit log so the simulation stays fast.
+
+Every new payment receives a variable attack opportunity. It can involve
+replay, amount tampering, a forged webhook, HTTP interception, credential
+exposure or database tampering. The selected scenario and its variation are
+different per payment and never bypass the transaction state machine.
+
+## Planned special gameplay features
+
+The extension layer is prepared for the planned HackHub scenarios:
+
+- transaction interception and rerouting,
+- amount or merchant-ID tampering detection,
+- replay and duplicate-payment detection,
+- access-control and session findings,
+- suspicious payment monitoring,
+- database and HTTP attack quests,
+- security alerts through the in-game UI, mail and terminal.
+
+These are simulated HackHub gameplay mechanics. They do not perform attacks
+against real external systems.
+
+## API examples
+
+Create a merchant checkout session:
+
+```http
+POST /v1/checkout/sessions
+x-api-key: hp_test_...
+Idempotency-Key: order-1001
+Content-Type: application/json
+
+{"order_id":"order-1001","amount":250,"description":"Network scanner","return_url":"https://shop-demo.test/order/complete"}
+```
+
+The response contains a short-lived checkout token. The player confirms it
+through the provider domain:
+
+```http
+POST /v1/checkout/sessions/cs_.../confirm
+x-checkout-token: chk_...
+Content-Type: application/json
+
+{"buyer_account_id":"player-demo"}
+```
+
+The merchant then captures the authorized session through
+`POST /v1/checkout/sessions/cs_.../capture`. HackPay sends a signed
+`payment.paid` webhook to the merchant's configured URL. Local webhook
+signatures use HMAC-SHA256 when Web Crypto is available; the online adapter
+remains the authoritative source for production signing and verification.
+
+Create a merchant with the local admin key:
+
+```http
+POST /v1/merchants
+x-admin-key: hackpay-local-admin
+Content-Type: application/json
+
+{"name":"Demo Shop","settlement_account_id":"merchant-demo"}
+```
+
+Create and process a payment:
+
+```http
+POST /v1/payments
+x-api-key: hp_test_...
+Idempotency-Key: order-1001
+Content-Type: application/json
+
+{"order_id":"order-1001","amount":250,"description":"Network scanner"}
+```
+
+```http
+POST /v1/payments/pay_.../confirm
+x-api-key: hp_test_...
+Content-Type: application/json
+
+{"buyer_account_id":"player-demo"}
+```
+
+```http
+POST /v1/payments/pay_.../capture
+x-api-key: hp_test_...
+```
+
+## Creator integration boundary
+
+`src/online/online-backend.ts` defines the adapter the creator can connect to an authoritative multiplayer ledger. The public API and transaction state machine do not need to change when the backend changes.
+
+The online implementation must provide authenticated player IDs, atomic transfers, idempotency, persistence, replay protection, server-side authorization and replication. The current offline account IDs are only test fixtures.

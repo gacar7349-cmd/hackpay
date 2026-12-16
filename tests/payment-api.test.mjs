@@ -1,0 +1,369 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  ExtensionHost,
+  defineHackPayExtension,
+} from "../dist-test/extensions.js";
+import { HackPayApi } from "../dist-test/http-api.js";
+import { OfflineBackend } from "../dist-test/offline-backend.js";
+import { PaymentService } from "../dist-test/payment-service.js";
+import { SecurityMonitor } from "../dist-test/security-monitor.js";
+import { ScenarioEngine } from "../dist-test/scenario-engine.js";
+
+function setup() {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "buyer",
+    iban: "HPBUYER",
+    owner: "Buyer",
+    balance: 1000,
+  });
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const service = new PaymentService(backend, () => 1700000000000);
+  const api = new HackPayApi(service, "admin-test");
+  return { backend, service, api };
+}
+
+async function request(api, method, path, body, headers = {}) {
+  return api.handle({
+    method,
+    path,
+    body: body && JSON.stringify(body),
+    headers,
+  });
+}
+
+test("merchant creation and idempotent payment creation", async () => {
+  const { api } = setup();
+  const merchantResponse = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    { name: "Demo Shop", settlement_account_id: "merchant" },
+    { "x-admin-key": "admin-test" },
+  );
+  assert.equal(merchantResponse.status, 201);
+  const merchant = merchantResponse.body.merchant;
+
+  const headers = {
+    "x-api-key": merchant.api_key,
+    "idempotency-key": "order-1",
+  };
+  const first = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "order-1",
+      amount: 125,
+      description: "VPN subscription",
+    },
+    headers,
+  );
+  const second = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "order-1",
+      amount: 125,
+      description: "VPN subscription",
+    },
+    headers,
+  );
+
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.equal(first.body.payment.paymentId, second.body.payment.paymentId);
+});
+
+test("payment capture moves money and refund reverses it", async () => {
+  const { api, backend } = setup();
+  const merchantResponse = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    { name: "Demo Shop", settlement_account_id: "merchant" },
+    { "x-admin-key": "admin-test" },
+  );
+  const merchant = merchantResponse.body.merchant;
+  const auth = { "x-api-key": merchant.api_key };
+  const created = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "order-2",
+      amount: 200,
+      description: "Security audit",
+    },
+    auth,
+  );
+  const paymentId = created.body.payment.paymentId;
+
+  await request(
+    api,
+    "POST",
+    `/v1/payments/${paymentId}/confirm`,
+    { buyer_account_id: "buyer" },
+    auth,
+  );
+  const captured = await request(
+    api,
+    "POST",
+    `/v1/payments/${paymentId}/capture`,
+    {},
+    auth,
+  );
+  assert.equal(captured.body.payment.status, "paid");
+  assert.equal(backend.getAccount("buyer").balance, 800);
+  assert.equal(backend.getAccount("merchant").balance, 200);
+
+  const refunded = await request(
+    api,
+    "POST",
+    `/v1/payments/${paymentId}/refund`,
+    {},
+    auth,
+  );
+  assert.equal(refunded.body.payment.status, "refunded");
+  assert.equal(backend.getAccount("buyer").balance, 1000);
+  assert.equal(backend.getAccount("merchant").balance, 0);
+});
+
+test("shop checkout session authorizes and captures through separate steps", async () => {
+  const { api, backend } = setup();
+  const merchantResponse = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    {
+      name: "Web Shop",
+      settlement_account_id: "merchant",
+      webhook_url: "https://shop.test/webhooks/hackpay",
+    },
+    { "x-admin-key": "admin-test" },
+  );
+  const merchant = merchantResponse.body.merchant;
+  const created = await request(
+    api,
+    "POST",
+    "/v1/checkout/sessions",
+    {
+      order_id: "web-order-1",
+      amount: 75,
+      description: "Casino subscription",
+      return_url: "https://shop.test/complete",
+    },
+    {
+      "x-api-key": merchant.api_key,
+      "idempotency-key": "web-order-1",
+    },
+  );
+
+  assert.equal(created.status, 201);
+  const checkout = created.body.checkout;
+  const publicView = await request(
+    api,
+    "GET",
+    `/v1/checkout/sessions/${checkout.checkout_id}?checkout_token=${checkout.checkout_token}`,
+  );
+  assert.equal(publicView.body.checkout.status, "open");
+
+  const authorized = await request(
+    api,
+    "POST",
+    `/v1/checkout/sessions/${checkout.checkout_id}/confirm`,
+    { buyer_account_id: "buyer" },
+    { "x-checkout-token": checkout.checkout_token },
+  );
+  assert.equal(authorized.body.checkout.status, "authorized");
+
+  const captured = await request(
+    api,
+    "POST",
+    `/v1/checkout/sessions/${checkout.checkout_id}/capture`,
+    {},
+    { "x-api-key": merchant.api_key },
+  );
+  assert.equal(captured.body.payment.status, "paid");
+  assert.equal(backend.getAccount("buyer").balance, 925);
+  assert.equal(backend.getAccount("merchant").balance, 75);
+});
+
+test("unauthorized requests are rejected", async () => {
+  const { api } = setup();
+  const response = await request(api, "POST", "/v1/payments", {
+    order_id: "order-3",
+    amount: 1,
+    description: "No access",
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.body.error.code, "unauthorized");
+});
+
+test("a merchant cannot access another merchant's payment", async () => {
+  const { api } = setup();
+  const first = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    { name: "Shop A", settlement_account_id: "merchant" },
+    { "x-admin-key": "admin-test" },
+  );
+  const second = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    { name: "Shop B", settlement_account_id: "merchant" },
+    { "x-admin-key": "admin-test" },
+  );
+  const created = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "private-order",
+      amount: 10,
+      description: "Private",
+    },
+    { "x-api-key": first.body.merchant.api_key },
+  );
+
+  const response = await request(
+    api,
+    "GET",
+    `/v1/payments/${created.body.payment.paymentId}`,
+    undefined,
+    { "x-api-key": second.body.merchant.api_key },
+  );
+  assert.equal(response.status, 403);
+  assert.equal(response.body.error.code, "forbidden");
+});
+
+test("extensions can reroute a capture without changing the API", async () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "buyer",
+    iban: "HPBUYER",
+    owner: "Buyer",
+    balance: 500,
+  });
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  backend.createAccount({
+    accountId: "escrow",
+    iban: "HPESCROW",
+    owner: "Escrow",
+    balance: 0,
+  });
+
+  const extensions = new ExtensionHost();
+  extensions.register(
+    defineHackPayExtension("reroute-lab", (context) => {
+      context.registerCaptureRule(() => ({
+        settlementAccountId: "escrow",
+      }));
+    }),
+  );
+
+  const service = new PaymentService(backend, () => 1700000000000, extensions);
+  const api = new HackPayApi(service, "admin-test");
+  const merchantResponse = await request(
+    api,
+    "POST",
+    "/v1/merchants",
+    { name: "Demo Shop", settlement_account_id: "merchant" },
+    { "x-admin-key": "admin-test" },
+  );
+  const auth = { "x-api-key": merchantResponse.body.merchant.api_key };
+  const created = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "reroute-order",
+      amount: 125,
+      description: "Reroute test",
+    },
+    auth,
+  );
+  const id = created.body.payment.paymentId;
+
+  await request(
+    api,
+    "POST",
+    `/v1/payments/${id}/confirm`,
+    { buyer_account_id: "buyer" },
+    auth,
+  );
+  const captured = await request(
+    api,
+    "POST",
+    `/v1/payments/${id}/capture`,
+    {},
+    auth,
+  );
+
+  assert.equal(captured.body.payment.status, "paid");
+  assert.equal(captured.body.payment.settlementAccountId, "escrow");
+  assert.equal(backend.getAccount("merchant").balance, 0);
+  assert.equal(backend.getAccount("escrow").balance, 125);
+});
+
+test("security monitoring records intercepted traffic and exposes it to admins", async () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const service = new PaymentService(backend);
+  const extensions = new ExtensionHost();
+  const monitor = new SecurityMonitor(extensions);
+  const api = new HackPayApi(service, "admin-test", monitor);
+
+  monitor.observeHttpIntercepted({
+    method: "POST",
+    path: "/v1/payments/pay_demo/capture",
+  });
+  monitor.observeWiresharkStarted({ source: "payment-lab" });
+
+  const status = await request(api, "GET", "/v1/monitor/status", undefined, {
+    "x-admin-key": "admin-test",
+  });
+  const events = await request(api, "GET", "/v1/monitor/events", undefined, {
+    "x-admin-key": "admin-test",
+  });
+  const alerts = await request(api, "GET", "/v1/monitor/alerts", undefined, {
+    "x-admin-key": "admin-test",
+  });
+
+  assert.equal(status.body.monitor.eventCount, 2);
+  assert.equal(events.body.events.length, 2);
+  assert.equal(alerts.body.alerts.length, 2);
+  assert.equal(alerts.body.alerts[0].code, "http_request_intercepted");
+});
+
+test("scenario engine varies the attack opportunity per payment", () => {
+  const values = [0, 0.4, 0.8, 0.2];
+  const engine = new ScenarioEngine(
+    () => 1700000000000,
+    () => values.shift() ?? 0,
+  );
+  const first = engine.issueForPayment({ paymentId: "pay_a" });
+  const second = engine.issueForPayment({ paymentId: "pay_b" });
+
+  assert.notEqual(first.kind, second.kind);
+  assert.equal(engine.getAll().length, 2);
+});

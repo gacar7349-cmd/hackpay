@@ -1,0 +1,10 @@
+{
+  "id": "hackpay",
+  "name": "HackPay",
+  "version": "0.1.0",
+  "author": "Ahmet",
+  "description": "An online-first, offline-testable payment gateway for HackHub.",
+  "apiVersion": 2,
+  "permissions": ["network", "bank", "events", "ui", "mail"],
+  "tags": ["network", "banking", "security", "api"]
+}
