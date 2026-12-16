@@ -476,6 +476,30 @@ test("security monitoring records intercepted traffic and exposes it to admins",
   assert.equal(alerts.body.alerts[0].code, "http_request_intercepted");
 });
 
+test("ordinary external observations do not create SIEM incidents or leak payloads", () => {
+  const soc = new SecurityOperationsCenter(() => 1_700_000_000_000);
+  const monitor = new SecurityMonitor(new ExtensionHost(), soc);
+
+  monitor.observeHttpRequest({
+    host: "hackkit.local",
+    headers: { "x-api-key": "external-secret" },
+    body: "external-body",
+  });
+  monitor.observeHttpRequest({ host: "api.hackhub.mod", path: "/health" });
+  monitor.observeHttpRequest({ host: "api.hackhub.mod", path: "/search" });
+  monitor.observeWiresharkStopped({ source: "player-wireshark" });
+
+  assert.equal(soc.getStatus().openAlertCount, 0);
+  assert.equal(
+    JSON.stringify(monitor.getEvents()).includes("external-secret"),
+    false,
+  );
+  assert.equal(
+    JSON.stringify(monitor.getEvents()).includes("external-body"),
+    false,
+  );
+});
+
 test("scenario engine varies the attack opportunity per payment", () => {
   const values = [0, 0.4, 0.8, 0.2];
   const engine = new ScenarioEngine(

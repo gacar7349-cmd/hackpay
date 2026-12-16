@@ -54,10 +54,7 @@ export class SecurityMonitor {
     this.soc?.ingest({
       category: auditCategory(kind),
       severity: auditSeverity(kind),
-      service:
-        readString(details, "service") ??
-        readString(details, "target") ??
-        "unknown",
+      service: readService(details),
       zone: readZone(details.zone),
       summary,
       correlationId:
@@ -184,12 +181,45 @@ function isEdited(value: unknown): boolean {
 }
 
 function safeData(value: unknown): unknown {
-  if (value === undefined) return undefined;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return String(value);
+  return sanitize(value);
+}
+
+const MAX_STRING_LENGTH = 512;
+const MAX_ARRAY_ENTRIES = 50;
+const MAX_OBJECT_DEPTH = 5;
+
+function sanitize(value: unknown, key = "", depth = 0): unknown {
+  if (value === undefined || value === null) return value;
+  if (isSensitiveKey(key)) {
+    if (key.toLowerCase() === "body" && typeof value === "string")
+      return `[redacted ${value.length} bytes]`;
+    return "[redacted]";
   }
+  if (typeof value === "string") {
+    return value.length > MAX_STRING_LENGTH
+      ? `${value.slice(0, MAX_STRING_LENGTH)}…[truncated]`
+      : value;
+  }
+  if (typeof value !== "object") return value;
+  if (depth >= MAX_OBJECT_DEPTH) return "[truncated]";
+  if (Array.isArray(value))
+    return value
+      .slice(0, MAX_ARRAY_ENTRIES)
+      .map((entry) => sanitize(entry, "", depth + 1));
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .slice(0, MAX_ARRAY_ENTRIES)
+      .map(([entryKey, entryValue]) => [
+        entryKey,
+        sanitize(entryValue, entryKey, depth + 1),
+      ]),
+  );
+}
+
+function isSensitiveKey(key: string): boolean {
+  return /^(authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password|iban|account[_-]?id|body)$/i.test(
+    key,
+  );
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -203,6 +233,19 @@ function readString(
   key: string,
 ): string | undefined {
   return typeof value[key] === "string" ? value[key] : undefined;
+}
+
+function readService(value: Record<string, unknown>): string {
+  const explicit = readString(value, "service") ?? readString(value, "target");
+  if (explicit) return explicit;
+  const host = readString(value, "host")?.toLowerCase();
+  if (!host) return "unknown";
+  if (host === "hackpay.test" || host === "gateway.hackpay.test")
+    return "gateway";
+  if (host === "shop-demo.test") return "shop-demo";
+  if (host.endsWith(".hackpay.test"))
+    return host.slice(0, -".hackpay.test".length);
+  return "unknown";
 }
 
 function readZone(value: unknown): import("./scenario-engine.js").SecurityZone {

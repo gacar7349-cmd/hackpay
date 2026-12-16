@@ -1834,7 +1834,7 @@ var SecurityMonitor = class {
     this.soc?.ingest({
       category: auditCategory(kind),
       severity: auditSeverity(kind),
-      service: readString(details, "service") ?? readString(details, "target") ?? "unknown",
+      service: readService(details),
       zone: readZone(details.zone),
       summary,
       correlationId: readString(details, "correlationId") ?? readString(details, "correlation_id"),
@@ -1941,18 +1941,54 @@ function isEdited(value) {
   );
 }
 function safeData(value) {
-  if (value === void 0) return void 0;
-  try {
-    return JSON.parse(JSON.stringify(value));
-  } catch {
-    return String(value);
+  return sanitize(value);
+}
+var MAX_STRING_LENGTH = 512;
+var MAX_ARRAY_ENTRIES = 50;
+var MAX_OBJECT_DEPTH = 5;
+function sanitize(value, key = "", depth = 0) {
+  if (value === void 0 || value === null) return value;
+  if (isSensitiveKey(key)) {
+    if (key.toLowerCase() === "body" && typeof value === "string")
+      return `[redacted ${value.length} bytes]`;
+    return "[redacted]";
   }
+  if (typeof value === "string") {
+    return value.length > MAX_STRING_LENGTH ? `${value.slice(0, MAX_STRING_LENGTH)}\u2026[truncated]` : value;
+  }
+  if (typeof value !== "object") return value;
+  if (depth >= MAX_OBJECT_DEPTH) return "[truncated]";
+  if (Array.isArray(value))
+    return value.slice(0, MAX_ARRAY_ENTRIES).map((entry) => sanitize(entry, "", depth + 1));
+  return Object.fromEntries(
+    Object.entries(value).slice(0, MAX_ARRAY_ENTRIES).map(([entryKey, entryValue]) => [
+      entryKey,
+      sanitize(entryValue, entryKey, depth + 1)
+    ])
+  );
+}
+function isSensitiveKey(key) {
+  return /^(authorization|cookie|set-cookie|x-api-key|api[_-]?key|token|secret|password|iban|account[_-]?id|body)$/i.test(
+    key
+  );
 }
 function asRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 function readString(value, key) {
   return typeof value[key] === "string" ? value[key] : void 0;
+}
+function readService(value) {
+  const explicit = readString(value, "service") ?? readString(value, "target");
+  if (explicit) return explicit;
+  const host = readString(value, "host")?.toLowerCase();
+  if (!host) return "unknown";
+  if (host === "hackpay.test" || host === "gateway.hackpay.test")
+    return "gateway";
+  if (host === "shop-demo.test") return "shop-demo";
+  if (host.endsWith(".hackpay.test"))
+    return host.slice(0, -".hackpay.test".length);
+  return "unknown";
 }
 function readZone(value) {
   const zones = [
@@ -2968,13 +3004,16 @@ var SecurityOperationsCenter = class {
     this.alerts.length = 0;
   }
   correlate(event) {
+    const hasStableIdentity = Boolean(
+      event.correlationId || event.service !== "unknown"
+    );
     const related = this.events.filter(
-      (candidate) => event.correlationId && candidate.correlationId === event.correlationId || candidate.service === event.service && Math.abs(candidate.at - event.at) <= 3e4
+      (candidate) => event.correlationId && candidate.correlationId === event.correlationId || hasStableIdentity && candidate.service === event.service && Math.abs(candidate.at - event.at) <= 3e4
     );
     const hasConfirmedSignal = related.some(
       (candidate) => candidate.status === "confirmed"
     );
-    const shouldAlert = event.severity === "high" || event.severity === "critical" || related.filter((candidate) => candidate.category === event.category).length >= 3;
+    const shouldAlert = event.severity === "high" || event.severity === "critical" || hasStableIdentity && related.filter((candidate) => candidate.category === event.category).length >= 3;
     if (!shouldAlert) return;
     const code = hasConfirmedSignal ? "confirmed_security_incident" : `correlated_${event.category}`;
     const existing = this.alerts.find(
@@ -6511,26 +6550,26 @@ function summarizeBilling(payments) {
 var import_hackhub_content_sdk3 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/portal.html
-var portal_default = `<!doctype html>
-<html><head><meta charset="utf-8"><style>
-:root{color-scheme:dark;font:14px Inter,Arial,sans-serif;background:#0d1424;color:#edf2ff}body{margin:0;padding:24px;background:linear-gradient(135deg,#101a2d,#1b1630);min-height:100vh}header{border-bottom:1px solid #3c4d72;padding-bottom:14px;margin-bottom:16px}.brand{color:#8fe0c0;font-size:12px;letter-spacing:.12em}.title{font-size:25px;margin:6px 0}.subtitle{color:#aab8d6}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button{background:#5268d8;color:#fff;border:0;border-radius:6px;padding:9px 13px;cursor:pointer}button.secondary{background:#263451}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.metric,.panel{background:#17243d;border:1px solid #304369;border-radius:9px;padding:12px}.metric small{display:block;color:#9eafd0;text-transform:uppercase;font-size:11px}.metric strong{display:block;font-size:22px;margin-top:5px}.panel{margin-top:12px}.panel h2{margin:0 0 9px;color:#cbd6ff;font-size:16px}.list{display:grid;gap:7px}.row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #293a5d;padding:7px 0}.row:last-child{border-bottom:0}.key{color:#9eafd0}.value{text-align:right;overflow-wrap:anywhere}.raw{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px;max-height:45vh;overflow:auto}input{background:#0b1220;border:1px solid #405277;color:#fff;border-radius:5px;padding:8px}
-</style></head>
-<body><header><div class="brand">HACKPAY / ENTERPRISE FINANCE</div><div class="title" id="title">Corporate Portal</div><div class="subtitle">Operational data from the local HackPay runtime.</div></header><div class="toolbar"><input id="access" type="password" placeholder="Admin key, if required"><button id="refresh">Refresh</button><button id="rotate" class="secondary">Rotate merchant key</button><button id="ticket" class="secondary">Create support ticket</button><button id="rawToggle" class="secondary">Developer JSON</button></div><main id="content">Loading\u2026</main><pre id="raw" class="raw"></pre>
-<script>
-const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};
-const show=(v)=>v===null||v===undefined?'\u2014':typeof v==='object'?JSON.stringify(v):String(v);
-function render(data){const root=document.getElementById('content');root.replaceChildren();if(!data||typeof data!=='object'){root.textContent=show(data);return}const entries=Object.entries(data);const summary=el('div',{className:'summary'});entries.filter(([,v])=>typeof v!=='object').slice(0,6).forEach(([key,value])=>{const metric=el('div',{className:'metric'});metric.append(el('small',{text:key}),el('strong',{text:show(value)}));summary.append(metric)});root.append(summary);entries.filter(([,v])=>Array.isArray(v)||typeof v==='object').slice(0,8).forEach(([key,value])=>{const panel=el('section',{className:'panel'});panel.append(el('h2',{text:key}));const list=el('div',{className:'list'});if(Array.isArray(value)){value.slice(0,20).forEach((item,index)=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:\`\${index+1}\`}),el('span',{className:'value',text:show(item)}));list.append(row)})}else Object.entries(value||{}).slice(0,20).forEach(([child,val])=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:child}),el('span',{className:'value',text:show(val)}));list.append(row)});panel.append(list);root.append(panel)})}
-function refresh(){try{const data=typeof getPortalData==='function'?getPortalData(document.getElementById('access').value):{error:'Portal export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}
-function rotate(){try{const data=typeof rotateMerchantKey==='function'?rotateMerchantKey():{error:'Key rotation is only available in the merchant portal'};render(data)}catch(error){render({error:String(error)})}}
-function ticket(){try{const data=typeof createTicket==='function'?createTicket():{error:'Ticket creation is only available in the support portal'};render(data)}catch(error){render({error:String(error)})}}
-document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('rotate').addEventListener('click',rotate);document.getElementById('ticket').addEventListener('click',ticket);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
-</script></body></html>
+var portal_default = `<!doctype html>\r
+<html><head><meta charset="utf-8"><style>\r
+:root{color-scheme:dark;font:14px Inter,Arial,sans-serif;background:#0d1424;color:#edf2ff}body{margin:0;padding:24px;background:linear-gradient(135deg,#101a2d,#1b1630);min-height:100vh}header{border-bottom:1px solid #3c4d72;padding-bottom:14px;margin-bottom:16px}.brand{color:#8fe0c0;font-size:12px;letter-spacing:.12em}.title{font-size:25px;margin:6px 0}.subtitle{color:#aab8d6}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}button{background:#5268d8;color:#fff;border:0;border-radius:6px;padding:9px 13px;cursor:pointer}button.secondary{background:#263451}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.metric,.panel{background:#17243d;border:1px solid #304369;border-radius:9px;padding:12px}.metric small{display:block;color:#9eafd0;text-transform:uppercase;font-size:11px}.metric strong{display:block;font-size:22px;margin-top:5px}.panel{margin-top:12px}.panel h2{margin:0 0 9px;color:#cbd6ff;font-size:16px}.list{display:grid;gap:7px}.row{display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #293a5d;padding:7px 0}.row:last-child{border-bottom:0}.key{color:#9eafd0}.value{text-align:right;overflow-wrap:anywhere}.raw{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px;max-height:45vh;overflow:auto}input{background:#0b1220;border:1px solid #405277;color:#fff;border-radius:5px;padding:8px}\r
+</style></head>\r
+<body><header><div class="brand">HACKPAY / ENTERPRISE FINANCE</div><div class="title" id="title">Corporate Portal</div><div class="subtitle">Operational data from the local HackPay runtime.</div></header><div class="toolbar"><input id="access" type="password" placeholder="Admin key, if required"><button id="refresh">Refresh</button><button id="rotate" class="secondary">Rotate merchant key</button><button id="ticket" class="secondary">Create support ticket</button><button id="rawToggle" class="secondary">Developer JSON</button></div><main id="content">Loading\u2026</main><pre id="raw" class="raw"></pre>\r
+<script>\r
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};\r
+const show=(v)=>v===null||v===undefined?'\u2014':typeof v==='object'?JSON.stringify(v):String(v);\r
+function render(data){const root=document.getElementById('content');root.replaceChildren();if(!data||typeof data!=='object'){root.textContent=show(data);return}const entries=Object.entries(data);const summary=el('div',{className:'summary'});entries.filter(([,v])=>typeof v!=='object').slice(0,6).forEach(([key,value])=>{const metric=el('div',{className:'metric'});metric.append(el('small',{text:key}),el('strong',{text:show(value)}));summary.append(metric)});root.append(summary);entries.filter(([,v])=>Array.isArray(v)||typeof v==='object').slice(0,8).forEach(([key,value])=>{const panel=el('section',{className:'panel'});panel.append(el('h2',{text:key}));const list=el('div',{className:'list'});if(Array.isArray(value)){value.slice(0,20).forEach((item,index)=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:\`\${index+1}\`}),el('span',{className:'value',text:show(item)}));list.append(row)})}else Object.entries(value||{}).slice(0,20).forEach(([child,val])=>{const row=el('div',{className:'row'});row.append(el('span',{className:'key',text:child}),el('span',{className:'value',text:show(val)}));list.append(row)});panel.append(list);root.append(panel)})}\r
+function refresh(){try{const data=typeof getPortalData==='function'?getPortalData(document.getElementById('access').value):{error:'Portal export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}\r
+function rotate(){try{const data=typeof rotateMerchantKey==='function'?rotateMerchantKey():{error:'Key rotation is only available in the merchant portal'};render(data)}catch(error){render({error:String(error)})}}\r
+function ticket(){try{const data=typeof createTicket==='function'?createTicket():{error:'Ticket creation is only available in the support portal'};render(data)}catch(error){render({error:String(error)})}}\r
+document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('rotate').addEventListener('click',rotate);document.getElementById('ticket').addEventListener('click',ticket);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();\r
+</script></body></html>\r
 `;
 
 // src/applications/pages/developer.html
-var developer_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px;background:#0f1729;color:#edf2ff;font:14px Arial}h1{color:#9eb0ff}.toolbar{display:flex;gap:8px;flex-wrap:wrap}button{padding:9px 13px;background:#5268d8;color:#fff;border:0;border-radius:6px}section{margin-top:14px;padding:14px;background:#182641;border:1px solid #33476f;border-radius:8px}li{margin:7px 0;color:#d4def9}pre{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px}</style></head><body><h1>HackPay Developer Portal</h1><p>Build against the versioned checkout, payment, webhook and player-tool contracts.</p><div class="toolbar"><button id="load">Load reference</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>
-const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);return n};function render(data){const root=document.getElementById('view');root.replaceChildren();if(!data||typeof data!=='object'){root.append(el('p',data));return}const intro=el('section');intro.append(el('h2',\`API version: \${data.version||'unknown'}\`),el('p',data.baseUrl||'Local contract'));root.append(intro);['endpoints','authentication','permissions','errorCodes','changelog'].forEach(key=>{if(!data[key])return;const section=el('section');section.append(el('h2',key));const list=el('ul');(Array.isArray(data[key])?data[key]:[data[key]]).slice(0,40).forEach(item=>list.append(el('li',typeof item==='object'?JSON.stringify(item):item)));section.append(list);root.append(section)})}function load(){try{const data=typeof getDeveloperDocs==='function'?getDeveloperDocs():{error:'Developer export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('load').addEventListener('click',load);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});load();
-</script></body></html>
+var developer_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:24px;background:#0f1729;color:#edf2ff;font:14px Arial}h1{color:#9eb0ff}.toolbar{display:flex;gap:8px;flex-wrap:wrap}button{padding:9px 13px;background:#5268d8;color:#fff;border:0;border-radius:6px}section{margin-top:14px;padding:14px;background:#182641;border:1px solid #33476f;border-radius:8px}li{margin:7px 0;color:#d4def9}pre{display:none;white-space:pre-wrap;background:#080d18;padding:12px;border-radius:8px}</style></head><body><h1>HackPay Developer Portal</h1><p>Build against the versioned checkout, payment, webhook and player-tool contracts.</p><div class="toolbar"><button id="load">Load reference</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>\r
+const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=String(text);return n};function render(data){const root=document.getElementById('view');root.replaceChildren();if(!data||typeof data!=='object'){root.append(el('p',data));return}const intro=el('section');intro.append(el('h2',\`API version: \${data.version||'unknown'}\`),el('p',data.baseUrl||'Local contract'));root.append(intro);['endpoints','authentication','permissions','errorCodes','changelog'].forEach(key=>{if(!data[key])return;const section=el('section');section.append(el('h2',key));const list=el('ul');(Array.isArray(data[key])?data[key]:[data[key]]).slice(0,40).forEach(item=>list.append(el('li',typeof item==='object'?JSON.stringify(item):item)));section.append(list);root.append(section)})}function load(){try{const data=typeof getDeveloperDocs==='function'?getDeveloperDocs():{error:'Developer export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('load').addEventListener('click',load);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});load();\r
+</script></body></html>\r
 `;
 
 // src/applications/websites.ts
@@ -6665,19 +6704,19 @@ CheckoutPortal = __decorateClass([
 var import_hackhub_content_sdk4 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/app.html
-var app_default = `<!doctype html>
-<html><head><meta charset="utf-8"><style>
-body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar,.nav{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.nav button{background:#18233b;border:1px solid #3b4d79}.nav button.selected{background:#5b74e6}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card,.section{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:10px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}
-</style></head>
-<body><h2 id="title">HackPay Enterprise Application</h2><p id="subtitle">Loading application profile\u2026</p><nav id="nav" class="nav"></nav><div class="toolbar"><button id="refresh">Refresh data</button><button id="action" hidden>Run operation</button><button class="secondary" id="rawToggle">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
-<script>
-const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};const display=value=>value===null||value===undefined?'\u2014':typeof value==='object'?JSON.stringify(value):String(value);let currentData={};let selectedSection='';
-function render(value){currentData=value||{};const root=document.getElementById('view');root.replaceChildren();if(!value||typeof value!=='object'){root.textContent=display(value);return}const entries=Object.entries(value).filter(([key])=>!selectedSection||key===selectedSection);const grid=el('div',{className:'grid'});entries.filter(([,item])=>typeof item!=='object').slice(0,8).forEach(([key,item])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:display(item)}));grid.append(card)});if(grid.childElementCount)root.append(grid);entries.filter(([,item])=>Array.isArray(item)||typeof item==='object').slice(0,8).forEach(([key,item])=>{const section=el('section',{className:'section'});section.append(el('h3',{text:key}));if(Array.isArray(item)&&item.length&&typeof item[0]==='object'){const table=el('table');const row=el('tr');const keys=[...new Set(item.flatMap(object=>Object.keys(object)))].slice(0,7);keys.forEach(column=>row.append(el('th',{text:column})));const head=el('thead');head.append(row);const body=el('tbody');item.slice(0,40).forEach(object=>{const dataRow=el('tr');keys.forEach(column=>dataRow.append(el('td',{text:display(object[column])})));body.append(dataRow)});table.append(head,body);section.append(table)}else{const detail=el('pre',{text:JSON.stringify(item,null,2)});detail.style.display='block';section.append(detail)}root.append(section)})}
-function renderNav(profile){document.getElementById('title').textContent=profile?.title||'HackPay Enterprise Application';document.getElementById('subtitle').textContent=profile?.subtitle||'Runtime data';const nav=document.getElementById('nav');nav.replaceChildren();(profile?.sections||[]).forEach(section=>{const button=el('button',{text:section});button.addEventListener('click',()=>{selectedSection=selectedSection===section?'':section;renderNav(profile);render(currentData)});if(selectedSection===section)button.className='selected';nav.append(button)});const action=document.getElementById('action');action.hidden=typeof runAppAction!=='function';if(profile?.actionLabel)action.textContent=profile.actionLabel}
-function refresh(){try{const profile=typeof getAppProfile==='function'?getAppProfile():{};renderNav(profile);const value=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
-function action(){try{const value=typeof runAppAction==='function'?runAppAction():{error:'No authorized action configured'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}
-document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('action').addEventListener('click',action);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
-</script></body></html>
+var app_default = `<!doctype html>\r
+<html><head><meta charset="utf-8"><style>\r
+body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar,.nav{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.nav button{background:#18233b;border:1px solid #3b4d79}.nav button.selected{background:#5b74e6}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card,.section{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:10px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}\r
+</style></head>\r
+<body><h2 id="title">HackPay Enterprise Application</h2><p id="subtitle">Loading application profile\u2026</p><nav id="nav" class="nav"></nav><div class="toolbar"><button id="refresh">Refresh data</button><button id="action" hidden>Run operation</button><button class="secondary" id="rawToggle">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>\r
+<script>\r
+const el=(tag,props={})=>{const node=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')node.textContent=String(value);else if(key==='className')node.className=String(value);else node.setAttribute(key,String(value))});return node};const display=value=>value===null||value===undefined?'\u2014':typeof value==='object'?JSON.stringify(value):String(value);let currentData={};let selectedSection='';\r
+function render(value){currentData=value||{};const root=document.getElementById('view');root.replaceChildren();if(!value||typeof value!=='object'){root.textContent=display(value);return}const entries=Object.entries(value).filter(([key])=>!selectedSection||key===selectedSection);const grid=el('div',{className:'grid'});entries.filter(([,item])=>typeof item!=='object').slice(0,8).forEach(([key,item])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:display(item)}));grid.append(card)});if(grid.childElementCount)root.append(grid);entries.filter(([,item])=>Array.isArray(item)||typeof item==='object').slice(0,8).forEach(([key,item])=>{const section=el('section',{className:'section'});section.append(el('h3',{text:key}));if(Array.isArray(item)&&item.length&&typeof item[0]==='object'){const table=el('table');const row=el('tr');const keys=[...new Set(item.flatMap(object=>Object.keys(object)))].slice(0,7);keys.forEach(column=>row.append(el('th',{text:column})));const head=el('thead');head.append(row);const body=el('tbody');item.slice(0,40).forEach(object=>{const dataRow=el('tr');keys.forEach(column=>dataRow.append(el('td',{text:display(object[column])})));body.append(dataRow)});table.append(head,body);section.append(table)}else{const detail=el('pre',{text:JSON.stringify(item,null,2)});detail.style.display='block';section.append(detail)}root.append(section)})}\r
+function renderNav(profile){document.getElementById('title').textContent=profile?.title||'HackPay Enterprise Application';document.getElementById('subtitle').textContent=profile?.subtitle||'Runtime data';const nav=document.getElementById('nav');nav.replaceChildren();(profile?.sections||[]).forEach(section=>{const button=el('button',{text:section});button.addEventListener('click',()=>{selectedSection=selectedSection===section?'':section;renderNav(profile);render(currentData)});if(selectedSection===section)button.className='selected';nav.append(button)});const action=document.getElementById('action');action.hidden=typeof runAppAction!=='function';if(profile?.actionLabel)action.textContent=profile.actionLabel}\r
+function refresh(){try{const profile=typeof getAppProfile==='function'?getAppProfile():{};renderNav(profile);const value=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}\r
+function action(){try{const value=typeof runAppAction==='function'?runAppAction():{error:'No authorized action configured'};render(value);document.getElementById('raw').textContent=JSON.stringify(value,null,2)}catch(error){render({error:String(error)})}}\r
+document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('action').addEventListener('click',action);document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();\r
+</script></body></html>\r
 `;
 
 // src/applications/desktop-apps.ts
@@ -6832,9 +6871,9 @@ HackPayServiceDesk = __decorateClass([
 var import_hackhub_content_sdk5 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/mobile.html
-var mobile_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#10131d;color:#eef2ff;font:14px Arial}h2{color:#9eb0ff}.toolbar{display:flex;gap:6px}button{padding:9px;background:#5268d8;color:#fff;border:0;border-radius:6px}.cards{display:grid;gap:8px;margin-top:12px}.card{padding:12px;background:#1a2740;border:1px solid #354970;border-radius:8px}.label{color:#9eb0d0;font-size:11px;text-transform:uppercase}.value{margin-top:5px;font-size:18px}pre{display:none;white-space:pre-wrap;background:#080b13;padding:12px;border-radius:8px}</style></head><body><h2 id="title">HackPay Mobile</h2><div class="toolbar"><button id="refresh">Refresh</button><button id="notify">Notify</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>
-const el=(tag,props={})=>{const n=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')n.textContent=String(value);else if(key==='className')n.className=String(value)});return n};function render(data){const root=document.getElementById('view');root.replaceChildren();const cards=el('div',{className:'cards'});if(data&&typeof data==='object')Object.entries(data).slice(0,16).forEach(([key,value])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:typeof value==='object'?JSON.stringify(value):value}));cards.append(card)});else cards.append(el('div',{className:'card',text:data}));root.append(cards)}function refresh(){try{const data=typeof getMobileData==='function'?getMobileData():{error:'Mobile export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('notify').addEventListener('click',()=>{if(window.HackhubSDK&&HackhubSDK.Phone)HackhubSDK.Phone.alert({title:'HackPay',message:'Security state refreshed.'})});document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();
-</script></body></html>
+var mobile_default = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#10131d;color:#eef2ff;font:14px Arial}h2{color:#9eb0ff}.toolbar{display:flex;gap:6px}button{padding:9px;background:#5268d8;color:#fff;border:0;border-radius:6px}.cards{display:grid;gap:8px;margin-top:12px}.card{padding:12px;background:#1a2740;border:1px solid #354970;border-radius:8px}.label{color:#9eb0d0;font-size:11px;text-transform:uppercase}.value{margin-top:5px;font-size:18px}pre{display:none;white-space:pre-wrap;background:#080b13;padding:12px;border-radius:8px}</style></head><body><h2 id="title">HackPay Mobile</h2><div class="toolbar"><button id="refresh">Refresh</button><button id="notify">Notify</button><button id="rawToggle">Developer JSON</button></div><main id="view">Loading\u2026</main><pre id="raw"></pre><script>\r
+const el=(tag,props={})=>{const n=document.createElement(tag);Object.entries(props).forEach(([key,value])=>{if(key==='text')n.textContent=String(value);else if(key==='className')n.className=String(value)});return n};function render(data){const root=document.getElementById('view');root.replaceChildren();const cards=el('div',{className:'cards'});if(data&&typeof data==='object')Object.entries(data).slice(0,16).forEach(([key,value])=>{const card=el('div',{className:'card'});card.append(el('div',{className:'label',text:key}),el('div',{className:'value',text:typeof value==='object'?JSON.stringify(value):value}));cards.append(card)});else cards.append(el('div',{className:'card',text:data}));root.append(cards)}function refresh(){try{const data=typeof getMobileData==='function'?getMobileData():{error:'Mobile export unavailable'};render(data);document.getElementById('raw').textContent=JSON.stringify(data,null,2)}catch(error){render({error:String(error)})}}document.getElementById('refresh').addEventListener('click',refresh);document.getElementById('notify').addEventListener('click',()=>{if(window.HackhubSDK&&HackhubSDK.Phone)HackhubSDK.Phone.alert({title:'HackPay',message:'Security state refreshed.'})});document.getElementById('rawToggle').addEventListener('click',()=>{const raw=document.getElementById('raw');raw.style.display=raw.style.display==='block'?'none':'block'});refresh();\r
+</script></body></html>\r
 `;
 
 // src/applications/phone-apps.ts

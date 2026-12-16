@@ -150,11 +150,15 @@ export class SecurityOperationsCenter {
   }
 
   private correlate(event: SecurityEvent): void {
+    const hasStableIdentity = Boolean(
+      event.correlationId || event.service !== "unknown",
+    );
     const related = this.events.filter(
       (candidate) =>
         (event.correlationId &&
           candidate.correlationId === event.correlationId) ||
-        (candidate.service === event.service &&
+        (hasStableIdentity &&
+          candidate.service === event.service &&
           Math.abs(candidate.at - event.at) <= 30_000),
     );
     const hasConfirmedSignal = related.some(
@@ -163,8 +167,9 @@ export class SecurityOperationsCenter {
     const shouldAlert =
       event.severity === "high" ||
       event.severity === "critical" ||
-      related.filter((candidate) => candidate.category === event.category)
-        .length >= 3;
+      (hasStableIdentity &&
+        related.filter((candidate) => candidate.category === event.category)
+          .length >= 3);
     if (!shouldAlert) return;
     const code = hasConfirmedSignal
       ? "confirmed_security_incident"
