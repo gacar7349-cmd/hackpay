@@ -7,6 +7,7 @@
     "build": "node scripts/build.mjs",
     "build:core": "tsc -p tsconfig.test.json",
     "format": "prettier --write \"src/**/*.{ts,d.ts}\" \"tests/**/*.mjs\" \"scripts/**/*.mjs\" \"*.{json,md}\"",
+    "loadtest": "npm run build:core && node scripts/phase5-load.mjs",
     "test": "npm run build:core && node --test tests/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

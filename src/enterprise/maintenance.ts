@@ -55,4 +55,21 @@ export class MaintenanceService {
   list(): MaintenanceWindow[] {
     return [...this.windows.values()].map((window) => ({ ...window }));
   }
+
+  exportState(): MaintenanceWindow[] {
+    return this.list();
+  }
+
+  restoreState(windows: MaintenanceWindow[]): void {
+    this.windows.clear();
+    for (const window of windows.slice(-100)) {
+      if (
+        window.maintenanceId &&
+        window.serviceId &&
+        window.endsAt > window.startsAt
+      ) {
+        this.windows.set(window.maintenanceId, { ...window });
+      }
+    }
+  }
 }

@@ -132,3 +132,27 @@ harness or approved debug path. Verify quarantine and the SIEM event, then
 check that no buyer or merchant balance changed. Create a virtual operation,
 consume part of its budget, exceed the budget and let it expire. Record the
 observed state transitions. Do not use a real payment for this check.
+
+## 9. Phase 5 player developer API
+
+With HackPay loaded, use the local player identity header:
+
+```text
+curl -H "x-player-id: player-demo" http://hackpay.test/v1/player/reference
+curl -H "x-player-id: player-demo" "http://hackpay.test/v1/player/events?page=1&page_size=10"
+curl -H "x-player-id: player-demo" http://hackpay.test/v1/player/operations
+curl -H "x-player-id: player-demo" http://hackpay.test/v1/player/jobs
+```
+
+Expected results are bounded JSON responses. Try `x-player-id: unknown-player`
+and verify `403 player_capability_denied`. Create an operation only with a
+future `expires_at`, a positive `resource_budget` and disposable virtual
+resource IDs. Verify that a real payment balance and ledger remain unchanged.
+
+## 10. Save/reload
+
+Create a support ticket, a virtual operation and a sandbox asset. Save the game,
+exit HackHub completely, reload the same save and open the admin/Service Desk
+views. Verify that the ticket, operation and asset remain, that no operation is
+rewarded twice, and that the payment ledger has not been reconstructed from a
+client snapshot. This is an outstanding manual test until performed in-game.

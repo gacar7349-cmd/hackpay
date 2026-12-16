@@ -89,6 +89,19 @@ export class SupportTicketService {
     return ticket ? cloneTicket(ticket) : undefined;
   }
 
+  exportState(): SupportTicket[] {
+    return this.list();
+  }
+
+  restoreState(tickets: SupportTicket[]): void {
+    this.tickets.clear();
+    for (const ticket of tickets.slice(-250)) {
+      if (ticket.ticketId && ticket.reporter && Array.isArray(ticket.history)) {
+        this.tickets.set(ticket.ticketId, cloneTicket(ticket));
+      }
+    }
+  }
+
   private require(ticketId: string): SupportTicket {
     const ticket = this.tickets.get(ticketId);
     if (!ticket) throw new Error(`Unknown support ticket: ${ticketId}`);

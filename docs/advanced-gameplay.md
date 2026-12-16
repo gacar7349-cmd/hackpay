@@ -29,3 +29,8 @@ signatures were found. The official 2.0 announcement describes those as game
 features, but that is not equivalent to a community-mod API. A future creator
 adapter can map confirmed incidents to those systems without exposing the
 financial ledger.
+
+Phase 5 adds persistent virtual operations, bounded jobs, versioned virtual
+assets, event queries and idempotent gameplay reward receipts. These are local
+simulation mechanisms backed by per-save storage; they are not native police,
+Heat or multiplayer state.

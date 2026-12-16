@@ -29,6 +29,7 @@ export interface ServiceExchange {
   attempt: number;
   status: number | "timeout" | "rejected";
   at: number;
+  durationMs?: number;
 }
 
 export interface ServiceHttpClient {
@@ -155,6 +156,7 @@ export class ServiceMesh {
     try {
       let lastError: ServiceUnavailableError | undefined;
       for (let attempt = 1; attempt <= target.retryLimit + 1; attempt += 1) {
+        const startedAt = this.now();
         try {
           const response = await withTimeout(
             this.client.fetch(`https://${target.hostname}${input.path}`, {
@@ -187,6 +189,7 @@ export class ServiceMesh {
             attempt,
             status: response.status,
             at: this.now(),
+            durationMs: Math.max(0, this.now() - startedAt),
           });
           if (response.status >= 400) {
             lastError = new ServiceUnavailableError(
@@ -215,6 +218,7 @@ export class ServiceMesh {
             attempt,
             status: "timeout",
             at: this.now(),
+            durationMs: Math.max(0, this.now() - startedAt),
           });
         }
       }

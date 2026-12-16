@@ -278,3 +278,15 @@ The Phase 4 application and gameplay model is documented in
 [`docs/adaptive-security.md`](docs/adaptive-security.md),
 [`docs/gameplay-economy.md`](docs/gameplay-economy.md) and
 [`docs/multiplayer-architecture.md`](docs/multiplayer-architecture.md).
+
+Phase 5 adds a bounded player developer platform, persistent virtual
+operations, save-backed jobs, event queries, versioned virtual infrastructure
+and idempotent gameplay reward receipts. Details are in
+[`docs/player-developer-platform.md`](docs/player-developer-platform.md),
+[`docs/persistent-operations.md`](docs/persistent-operations.md),
+[`docs/job-management.md`](docs/job-management.md),
+[`docs/event-query.md`](docs/event-query.md),
+[`docs/virtual-infrastructure.md`](docs/virtual-infrastructure.md),
+[`docs/observability.md`](docs/observability.md),
+[`docs/persistence.md`](docs/persistence.md) and
+[`docs/creator-integration.md`](docs/creator-integration.md).

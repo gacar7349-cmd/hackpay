@@ -4,6 +4,8 @@ import { ServiceMesh, ServiceUnavailableError } from "./service-mesh.js";
 import type { SecurityMonitor } from "./security-monitor.js";
 import type { ApiRequest, ApiResponse } from "./types.js";
 import type { SecurityControlPlane } from "../security/control-plane.js";
+import type { PlayerDeveloperApi } from "../player-tools/developer-api.js";
+import { PlayerCapabilityError } from "../player-tools/permissions.js";
 
 export class HackPayApi {
   constructor(
@@ -13,6 +15,7 @@ export class HackPayApi {
     private readonly scenarios?: ScenarioEngine,
     private readonly mesh?: ServiceMesh,
     private readonly security?: SecurityControlPlane,
+    private readonly playerApi?: PlayerDeveloperApi,
   ) {}
 
   async handle(request: ApiRequest): Promise<ApiResponse> {
@@ -27,6 +30,94 @@ export class HackPayApi {
           backend: "offline",
           monitor: this.monitor ? "ready" : "disabled",
           network: this.mesh ? "native-simulated" : "not-configured",
+        });
+      }
+
+      if (path === "/v1/player/reference" && request.method === "GET") {
+        return this.ok({
+          success: true,
+          reference: this.requirePlayerApi().getReference(),
+        });
+      }
+
+      if (path === "/v1/player/events" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        const result = this.requirePlayerApi().queryEvents(playerId, {
+          from: optionalNumber(query.from),
+          to: optionalNumber(query.to),
+          type: query.type,
+          service: query.service,
+          resourceId: query.resource_id,
+          severity: query.severity as never,
+          correlationId: query.correlation_id,
+          operationId: query.operation_id,
+          source: query.source as never,
+          sort: query.sort === "asc" ? "asc" : "desc",
+          page: optionalNumber(query.page),
+          pageSize: optionalNumber(query.page_size),
+        });
+        return this.ok({
+          success: true,
+          request_id: requestId(request),
+          ...result,
+        });
+      }
+
+      if (path === "/v1/player/operations" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        return this.ok({
+          success: true,
+          operations: this.requirePlayerApi().getOperations(playerId),
+        });
+      }
+
+      if (path === "/v1/player/operations" && request.method === "POST") {
+        const playerId = this.requirePlayerIdentity(request);
+        const operation = this.requirePlayerApi().createOperation(playerId, {
+          resourceIds: arrayField(body, "resource_ids"),
+          prerequisites: stringArrayField(body, "prerequisites", false),
+          dependencies: stringArrayField(body, "dependencies", false),
+          expiresAt: numberField(body, "expires_at"),
+          resourceBudget: numberField(body, "resource_budget"),
+          riskBudget: optionalNumberField(body, "risk_budget"),
+          completionConditions: stringArrayField(
+            body,
+            "completion_conditions",
+            false,
+          ),
+        });
+        return { status: 201, body: { success: true, operation } };
+      }
+
+      if (path === "/v1/player/jobs" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        return this.ok({
+          success: true,
+          jobs: this.requirePlayerApi().getJobs(playerId),
+        });
+      }
+
+      if (path === "/v1/player/jobs" && request.method === "POST") {
+        const playerId = this.requirePlayerIdentity(request);
+        const job = this.requirePlayerApi().createJob(playerId, {
+          permissions: stringArrayField(body, "permissions"),
+          operationId: stringField(body, "operation_id", false),
+          kind: stringField(body, "kind") as "once" | "periodic" | "event",
+          firstRunAt: numberField(body, "first_run_at"),
+          intervalMs: optionalNumberField(body, "interval_ms"),
+          runtimeBudget: numberField(body, "runtime_budget"),
+          maxRuns: optionalNumberField(body, "max_runs"),
+          expiresAt: optionalNumberField(body, "expires_at"),
+          eventType: stringField(body, "event_type", false),
+        });
+        return { status: 201, body: { success: true, job } };
+      }
+
+      if (path === "/v1/player/sandbox" && request.method === "GET") {
+        const playerId = this.requirePlayerIdentity(request);
+        return this.ok({
+          success: true,
+          ...this.requirePlayerApi().getSandbox(playerId),
         });
       }
 
@@ -393,6 +484,9 @@ export class HackPayApi {
       if (error instanceof PaymentError) {
         return this.error(error.status, error.code, error.message);
       }
+      if (error instanceof PlayerCapabilityError) {
+        return this.error(error.status, error.code, error.message);
+      }
       const message =
         error instanceof Error ? error.message : "Unexpected error";
       return this.error(500, "internal_error", message);
@@ -418,6 +512,24 @@ export class HackPayApi {
       );
     }
     return this.security;
+  }
+
+  private requirePlayerApi(): PlayerDeveloperApi {
+    if (!this.playerApi) {
+      throw new PaymentError(
+        "player_tools_unavailable",
+        "Player developer tools are not configured",
+        503,
+      );
+    }
+    return this.playerApi;
+  }
+
+  private requirePlayerIdentity(request: ApiRequest): string {
+    const identity = header(request, "x-player-id");
+    if (!identity)
+      throw new PaymentError("unauthorized", "Player identity required", 401);
+    return identity;
   }
 
   private requireMerchant(request: ApiRequest) {
@@ -547,6 +659,59 @@ function numberField(body: Record<string, unknown>, key: string): number {
   if (typeof value !== "number")
     throw new PaymentError("invalid_request", `${key} must be a number`);
   return value;
+}
+
+function optionalNumber(value?: string): number | undefined {
+  if (value === undefined || value === "") return undefined;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed))
+    throw new PaymentError(
+      "invalid_request",
+      "Query parameter must be numeric",
+    );
+  return parsed;
+}
+
+function optionalNumberField(
+  body: Record<string, unknown>,
+  key: string,
+): number | undefined {
+  const value = body[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "number")
+    throw new PaymentError("invalid_request", `${key} must be a number`);
+  return value;
+}
+
+function arrayField(body: Record<string, unknown>, key: string): string[] {
+  const value = body[key];
+  if (
+    !Array.isArray(value) ||
+    value.some((entry) => typeof entry !== "string")
+  ) {
+    throw new PaymentError(
+      "invalid_request",
+      `${key} must be an array of strings`,
+    );
+  }
+  return value as string[];
+}
+
+function stringArrayField(
+  body: Record<string, unknown>,
+  key: string,
+  required = true,
+): string[] {
+  const value = body[key];
+  if (value === undefined && !required) return [];
+  return arrayField(body, key);
+}
+
+function requestId(request: ApiRequest): string {
+  return (
+    header(request, "x-request-id") ??
+    `req_${Math.random().toString(36).slice(2, 14)}`
+  );
 }
 
 function header(request: ApiRequest, name: string): string | undefined {

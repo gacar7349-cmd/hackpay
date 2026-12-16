@@ -102,6 +102,19 @@ The application layer may expose service health, support and security state,
 but it cannot bypass API authentication, payment state transitions,
 idempotency or financial posting rules.
 
+## Phase 5 player tooling and persistence
+
+`src/player-tools/` exposes capability-limited developer APIs, bounded event
+queries and virtual job metadata. `src/persistence/` separates the memory test
+store from the official per-save `SaveStorage` adapter. Operations, jobs,
+virtual assets, tickets and gameplay reward receipts can therefore survive a
+save/reload without persisting an authoritative money transfer.
+
+`src/observability/event-query.ts` joins SIEM events and ServiceMesh exchanges
+with pagination and redaction. Its network rows are internal application
+observations; only the underlying SDK HTTP/network activity can be checked in
+Wireshark or Borp Proxy.
+
 ## Online boundary
 
 `src/online/online-backend.ts` contains the creator integration contract. A

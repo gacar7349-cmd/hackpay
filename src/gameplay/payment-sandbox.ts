@@ -2,7 +2,14 @@ import { Random } from "../core/random.js";
 import type { SecurityOperationsCenter } from "../security/siem.js";
 
 export type SandboxPaymentState =
-  "created" | "quarantined" | "restored" | "completed" | "expired";
+  | "created"
+  | "authorized"
+  | "processing"
+  | "settled"
+  | "quarantined"
+  | "restored"
+  | "completed"
+  | "expired";
 export type SandboxAnomaly =
   | "recipient_mismatch"
   | "amount_mismatch"
@@ -21,6 +28,9 @@ export interface VirtualTestPayment {
   anomalies: SandboxAnomaly[];
   createdAt: number;
   updatedAt: number;
+  queuePosition: number;
+  authorizationId?: string;
+  settlementId?: string;
 }
 
 export class PaymentSandboxService {
@@ -49,6 +59,7 @@ export class PaymentSandboxService {
       anomalies: [],
       createdAt: this.now(),
       updatedAt: this.now(),
+      queuePosition: this.payments.size + 1,
     };
     this.payments.set(payment.sandboxPaymentId, payment);
     return clonePayment(payment);
@@ -89,9 +100,54 @@ export class PaymentSandboxService {
     return clonePayment(payment);
   }
 
-  complete(paymentId: string): VirtualTestPayment {
+  authorize(paymentId: string): VirtualTestPayment {
     const payment = this.require(paymentId);
     if (payment.state !== "created" && payment.state !== "restored") {
+      throw new Error("Sandbox payment is not ready for authorization");
+    }
+    payment.state = "authorized";
+    payment.authorizationId ??= `sandbox_auth_${Random.id(10)}`;
+    payment.updatedAt = this.now();
+    return clonePayment(payment);
+  }
+
+  process(paymentId: string): VirtualTestPayment {
+    const payment = this.require(paymentId);
+    if (payment.state !== "authorized")
+      throw new Error("Sandbox payment is not authorized");
+    payment.state = "processing";
+    payment.updatedAt = this.now();
+    return clonePayment(payment);
+  }
+
+  settle(paymentId: string): VirtualTestPayment {
+    const payment = this.require(paymentId);
+    if (payment.state !== "processing")
+      throw new Error("Sandbox payment is not processing");
+    payment.state = "settled";
+    payment.settlementId ??= `sandbox_settle_${Random.id(10)}`;
+    payment.updatedAt = this.now();
+    return clonePayment(payment);
+  }
+
+  reconcile(paymentId: string): { balanced: boolean; reasons: string[] } {
+    const payment = this.require(paymentId);
+    const reasons: string[] = [];
+    if (payment.expectedRecipient !== payment.observedRecipient)
+      reasons.push("recipient_mismatch");
+    if (payment.expectedAmount !== payment.observedAmount)
+      reasons.push("amount_mismatch");
+    if (payment.anomalies.length) reasons.push(...payment.anomalies);
+    return { balanced: reasons.length === 0, reasons: [...new Set(reasons)] };
+  }
+
+  complete(paymentId: string): VirtualTestPayment {
+    const payment = this.require(paymentId);
+    if (
+      payment.state !== "created" &&
+      payment.state !== "restored" &&
+      payment.state !== "settled"
+    ) {
       throw new Error("Sandbox payment is not ready to complete");
     }
     payment.state = "completed";

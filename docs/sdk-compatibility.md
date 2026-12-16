@@ -22,6 +22,7 @@ https://docs.hotbunny.dev/hackhub/.
 | Bank events          | `Bank.Transfer`                                                                               | Settlement telemetry                                                        | HackPay's offline ledger remains separate from the native bank                    |
 | Database events      | `Database.Connected`, `Database.DataUpdate`                                                   | Database-change telemetry                                                   | No claim that HackPay controls every native database                              |
 | Persistence          | `Storage`, `SaveStorage`, `Variables`, `SharedStorage`                                        | Not used for authoritative ledger state                                     | Persistence is available to mods, but does not make the mod authoritative online  |
+| Phase 5 save state   | `SaveStorage.get/set/remove`                                                                  | Per-save enterprise, operation, job and reward snapshots                    | Native SDK persistence; schema validation and limits are mod-owned                |
 | Scheduling           | `Scheduler.register`, `schedule`, `scheduleAt`, `cancel`                                      | Daily security lifecycle checks                                             | Save-resilient; handler is registered on every load                               |
 | IAM / IDS / SIEM     | No native namespace in installed types                                                        | Mod-owned security control plane                                            | Explicit local simulation until creator APIs exist                                |
 | Terminal             | Native RabbitOS commands such as `curl`, `nslookup`, `ping`                                   | Used as a client of the HTTP/network simulation                             | HackPay does not register RabbitOS commands                                       |
@@ -59,6 +60,9 @@ https://docs.hotbunny.dev/hackhub/.
 - The installed declarations contain no native community-mod API for heat,
   police, IDS/IPS, attack records, rootkits, backdoors, crews or bug bounties.
   Phase 4 therefore keeps those as creator integration contracts.
+- Phase 5 player tools are HTTP endpoints implemented by HackPay. They are not
+  new RabbitOS commands and do not imply arbitrary code execution or filesystem
+  access for player scripts.
 
 ## Verification commands
 

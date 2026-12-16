@@ -27,6 +27,7 @@ import { IncidentResponseService } from "./security/incident-response";
 import { SecurityLifecycle } from "./security/security-lifecycle";
 import { SecurityPolicyEngine } from "./security/security-policy";
 import { SecurityOperationsCenter } from "./security/siem";
+import { SaveStateStore } from "./persistence/hackhub-save-store";
 import { signWebhook, verifyWebhook } from "./core/webhooks";
 import { createTransactionLabExtension } from "./extensions/transaction-lab";
 import {
@@ -164,6 +165,7 @@ export default class HackPayMod extends Bootstrap {
   private unsubscribeTelemetry: Array<() => void> = [];
   private unsubscribeInternal: Array<() => void> = [];
   private security?: SecurityControlPlane;
+  private enterprise?: EnterpriseRuntime;
 
   OnModPackageLoaded(): void {
     const backend = new OfflineBackend();
@@ -300,8 +302,10 @@ export default class HackPayMod extends Bootstrap {
       security: this.security,
       serviceDefinitions: SERVICE_DEFINITIONS,
       adminKey: "hackpay-local-admin",
+      stateStore: new SaveStateStore(),
       now: () => Time.now(),
     });
+    this.enterprise = enterprise;
     setEnterpriseRuntime(enterprise);
     const api = new HackPayApi(
       service,
@@ -310,6 +314,7 @@ export default class HackPayMod extends Bootstrap {
       scenarios,
       mesh,
       this.security,
+      enterprise.developerApi,
     );
 
     Http.registerHost("hackpay.test", this.createGateway(api));
@@ -448,6 +453,7 @@ export default class HackPayMod extends Bootstrap {
   }
 
   OnModPackageUnloaded(): void {
+    this.enterprise?.saveState();
     this.unsubscribeBankTransfer?.();
     for (const unsubscribe of this.unsubscribeTelemetry) unsubscribe();
     for (const unsubscribe of this.unsubscribeInternal) unsubscribe();
@@ -465,6 +471,7 @@ export default class HackPayMod extends Bootstrap {
     Network.removeDomain("gateway.hackpay.test");
     Network.removeDomain("shop-demo.test");
     this.security = undefined;
+    this.enterprise = undefined;
     clearEnterpriseRuntime();
   }
 

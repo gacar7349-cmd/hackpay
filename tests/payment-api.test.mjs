@@ -24,6 +24,17 @@ import { SecurityPolicyEngine } from "../dist-test/security/security-policy.js";
 import { EnterpriseRuntime } from "../dist-test/enterprise/runtime.js";
 import { OperationService } from "../dist-test/gameplay/operations.js";
 import { PaymentSandboxService } from "../dist-test/gameplay/payment-sandbox.js";
+import { EnterpriseRegistry } from "../dist-test/enterprise/company.js";
+import { OperationStore } from "../dist-test/gameplay/operation-store.js";
+import {
+  VirtualAssetRegistry,
+  dependencyClosure,
+} from "../dist-test/gameplay/virtual-assets.js";
+import { GameplayRewardLedger } from "../dist-test/gameplay/rewards.js";
+import { VirtualJobManager } from "../dist-test/player-tools/job-manager.js";
+import { PlayerJobScheduler } from "../dist-test/player-tools/job-scheduler.js";
+import { EventQueryEngine } from "../dist-test/observability/event-query.js";
+import { MemoryStateStore } from "../dist-test/persistence/state-store.js";
 
 const ENTERPRISE_SERVICES = [
   {
@@ -1027,6 +1038,25 @@ test("payment sandbox quarantines anomalies without changing the ledger", () => 
   );
 });
 
+test("payment sandbox models authorization, processing, settlement and reconciliation", () => {
+  const sandbox = new PaymentSandboxService(() => 1700000000000);
+  const payment = sandbox.create({
+    playerIdentityId: "player-demo",
+    recipient: "merchant-demo",
+    amount: 40,
+  });
+  assert.equal(sandbox.authorize(payment.sandboxPaymentId).state, "authorized");
+  assert.equal(sandbox.process(payment.sandboxPaymentId).state, "processing");
+  const settled = sandbox.settle(payment.sandboxPaymentId);
+  assert.equal(settled.state, "settled");
+  assert.deepEqual(sandbox.reconcile(payment.sandboxPaymentId), {
+    balanced: true,
+    reasons: [],
+  });
+  sandbox.injectAnomaly(payment.sandboxPaymentId, "duplicate_message");
+  assert.equal(sandbox.reconcile(payment.sandboxPaymentId).balanced, false);
+});
+
 test("virtual operations enforce budgets and expire deterministically", () => {
   let now = 1_700_000_000_000;
   const operations = new OperationService(() => now);
@@ -1045,4 +1075,292 @@ test("virtual operations enforce budgets and expire deterministically", () => {
   );
   now += 100;
   assert.equal(operations.refresh()[0].state, "expired");
+});
+
+test("persistent operations survive reload with schema-bounded storage", () => {
+  let now = 1_700_000_000_000;
+  const state = new MemoryStateStore();
+  const first = new OperationService(
+    () => now,
+    new OperationStore(state, "operations", () => now),
+  );
+  const created = first.create({
+    playerIdentityId: "player-demo",
+    resourceIds: ["virtual-gateway"],
+    expiresAt: now + 1000,
+    resourceBudget: 20,
+    riskBudget: 5,
+  });
+  first.start(created.operationId);
+  first.addObservation(created.operationId, "captured service exchange");
+  first.consume(created.operationId, 4, "analysis");
+
+  const reloaded = new OperationService(
+    () => now,
+    new OperationStore(state, "operations", () => now),
+  );
+  const restored = reloaded.list()[0];
+  assert.equal(restored.operationId, created.operationId);
+  assert.equal(restored.resourceConsumed, 4);
+  assert.deepEqual(restored.observations, ["captured service exchange"]);
+});
+
+test("virtual jobs use bounded lifecycle transitions without executing code", () => {
+  let now = 1_700_000_000_000;
+  const state = new MemoryStateStore();
+  const jobs = new VirtualJobManager(() => now, state);
+  const scheduler = new PlayerJobScheduler(jobs);
+  const job = scheduler.scheduleOnce({
+    ownerIdentityId: "player-demo",
+    permissions: ["events:read"],
+    firstRunAt: now + 10,
+    runtimeBudget: 5,
+  });
+  assert.equal(jobs.due(now).length, 0);
+  now += 10;
+  assert.equal(scheduler.tick(now)[0].state, "running");
+  assert.throws(() => scheduler.complete(job.jobId, 6, now), /budget exceeded/);
+  assert.equal(scheduler.complete(job.jobId, 2, now).state, "completed");
+  const reloaded = new VirtualJobManager(() => now, state);
+  assert.equal(reloaded.list()[0].state, "completed");
+});
+
+test("event query filters, paginates and redacts sensitive fields", () => {
+  const soc = new SecurityOperationsCenter(() => 1700000000000);
+  const first = soc.ingest({
+    category: "configuration",
+    severity: "medium",
+    service: "gateway",
+    zone: "DMZ",
+    summary: "Configuration reviewed",
+    correlationId: "corr_1",
+    data: { operationId: "op_1", api_key: "never-return-this" },
+  });
+  soc.ingest({
+    category: "payment_integrity",
+    severity: "high",
+    service: "payments",
+    zone: "APPLICATION",
+    summary: "Sandbox anomaly",
+    correlationId: "corr_2",
+  });
+  const query = new EventQueryEngine(
+    () => soc.listEvents(),
+    () => [
+      {
+        correlationId: "corr_net",
+        source: "gateway",
+        target: "auth",
+        path: "/internal/check",
+        attempt: 1,
+        status: 200,
+        at: 1700000000001,
+      },
+    ],
+  );
+  const result = query.query({
+    pageSize: 1,
+    source: "security",
+    correlationId: "corr_1",
+  });
+  assert.equal(result.total, 1);
+  assert.equal(result.events[0].eventId, first.eventId);
+  assert.equal(result.events[0].data.api_key, undefined);
+  assert.equal(result.aggregates.byType.configuration, 1);
+});
+
+test("virtual asset dependencies stay inside the gameplay resource graph", () => {
+  const assets = new VirtualAssetRegistry(() => 1700000000000);
+  const database = assets.create({
+    resourceId: "asset-db",
+    type: "test_service",
+    version: "1.0.0",
+    ownerIdentityId: "simulation",
+    policy: ["observe"],
+    zone: "RESTRICTED_FINANCIAL",
+    dependencies: [],
+    state: { integrity: true },
+    interactions: ["observe"],
+  });
+  assets.create({
+    resourceId: "asset-payments",
+    type: "test_service",
+    version: "1.0.0",
+    ownerIdentityId: "simulation",
+    policy: ["observe"],
+    zone: "APPLICATION",
+    dependencies: [database.resourceId],
+    state: { queue: 0 },
+    interactions: ["observe", "quarantine"],
+  });
+  assert.deepEqual(dependencyClosure(assets, "asset-payments"), [
+    "asset-payments",
+    "asset-db",
+  ]);
+  assert.equal(assets.canInteract("asset-payments", "quarantine"), true);
+  assert.equal(assets.canInteract("asset-db", "quarantine"), false);
+});
+
+test("gameplay rewards are idempotent and do not touch the ledger", () => {
+  const state = new MemoryStateStore();
+  const rewards = new GameplayRewardLedger(() => 1700000000000, state);
+  const input = {
+    operationId: "op_reward_1",
+    playerIdentityId: "player-demo",
+    budget: "security-research",
+    amount: 10,
+  };
+  const first = rewards.claim(input);
+  const second = rewards.claim(input);
+  assert.equal(first.rewardId, second.rewardId);
+  assert.equal(rewards.list().length, 1);
+  assert.equal(state.get("rewards").data.length, 1);
+});
+
+test("enterprise service versioning records deploy and rollback history", () => {
+  const registry = new EnterpriseRegistry(() => 1700000000000);
+  registry.registerService(ENTERPRISE_SERVICES[0]);
+  registry.deployVersion("gateway", "0.0.2", "emp_infra_01", ["auth"]);
+  assert.equal(registry.getService("gateway").previousVersion, "0.0.1");
+  registry.rollback("gateway", "emp_infra_01");
+  assert.equal(registry.getService("gateway").version, "0.0.1");
+  assert.equal(
+    registry.getHistory("gateway").some((entry) => entry.type === "rollback"),
+    true,
+  );
+});
+
+test("player developer API exposes bounded event and operation endpoints", async () => {
+  const backend = new OfflineBackend();
+  const payments = new PaymentService(backend);
+  const security = securitySetup();
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+  const runtime = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security,
+    serviceDefinitions: ENTERPRISE_SERVICES,
+  });
+  const api = new HackPayApi(
+    payments,
+    "admin-test",
+    undefined,
+    undefined,
+    mesh,
+    security,
+    runtime.developerApi,
+  );
+  security.soc.ingest({
+    category: "network_observation",
+    severity: "low",
+    service: "gateway",
+    zone: "DMZ",
+    summary: "Player-visible exchange",
+  });
+  const events = await request(
+    api,
+    "GET",
+    "/v1/player/events?page_size=1",
+    undefined,
+    { "x-player-id": "player-demo" },
+  );
+  assert.equal(events.status, 200);
+  assert.equal(events.body.events.length, 1);
+  const created = await request(
+    api,
+    "POST",
+    "/v1/player/operations",
+    {
+      resource_ids: ["virtual-gateway"],
+      expires_at: Date.now() + 100000,
+      resource_budget: 10,
+    },
+    { "x-player-id": "player-demo" },
+  );
+  assert.equal(created.status, 201);
+  const job = await request(
+    api,
+    "POST",
+    "/v1/player/jobs",
+    {
+      permissions: ["events:read"],
+      kind: "once",
+      first_run_at: Date.now() + 1000,
+      runtime_budget: 2,
+    },
+    { "x-player-id": "player-demo" },
+  );
+  assert.equal(job.status, 201);
+  const sandbox = await request(api, "GET", "/v1/player/sandbox", undefined, {
+    "x-player-id": "player-demo",
+  });
+  assert.equal(sandbox.status, 200);
+  assert.deepEqual(sandbox.body.sandboxPayments, []);
+  const denied = await request(api, "GET", "/v1/player/events", undefined, {
+    "x-player-id": "unknown-player",
+  });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error.code, "player_capability_denied");
+});
+
+test("enterprise save and reload restores tickets, services, assets and operations", () => {
+  const state = new MemoryStateStore();
+  const backend = new OfflineBackend();
+  const payments = new PaymentService(backend);
+  const security = securitySetup();
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+  const first = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security,
+    serviceDefinitions: ENTERPRISE_SERVICES,
+    stateStore: state,
+  });
+  first.createTicket({
+    title: "Persistent ticket",
+    category: "technical",
+    priority: "P3",
+    reporter: "player-demo",
+  });
+  first.assets.create({
+    resourceId: "persistent-asset",
+    type: "company_document",
+    version: "1",
+    ownerIdentityId: "player-demo",
+    policy: ["read"],
+    zone: "INTERNAL_SERVICES",
+    dependencies: [],
+    state: { available: true },
+    interactions: ["read"],
+  });
+  first.createPlayerOperation({
+    playerIdentityId: "player-demo",
+    resourceIds: ["persistent-asset"],
+    expiresAt: Date.now() + 100000,
+    resourceBudget: 5,
+  });
+  first.saveState();
+
+  const second = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security,
+    serviceDefinitions: ENTERPRISE_SERVICES,
+    stateStore: state,
+  });
+  assert.equal(second.tickets.list()[0].title, "Persistent ticket");
+  assert.equal(
+    second.assets.get("persistent-asset").resourceId,
+    "persistent-asset",
+  );
+  assert.equal(second.operations.list().length, 1);
 });

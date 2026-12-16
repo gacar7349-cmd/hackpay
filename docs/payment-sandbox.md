@@ -10,6 +10,11 @@ amounts. Supported deterministic anomaly types are:
 - delayed message;
 - integrity mismatch.
 
+The normal test lifecycle is `created -> authorized -> processing -> settled ->
+completed`. A mismatch moves the record to `quarantined`; after review it can
+be restored. `reconcile()` reports recipient, amount and duplicate/integrity
+reasons without creating a ledger transaction.
+
 An injected anomaly moves the test payment to quarantine and emits a high
 severity SIEM event with a correlation ID. The sandbox can be restored and
 completed after review. It never calls `PaymentService`, never writes an

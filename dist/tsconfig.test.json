@@ -11,6 +11,9 @@
     "src/core/**/*.ts",
     "src/security/**/*.ts",
     "src/enterprise/**/*.ts",
-    "src/gameplay/**/*.ts"
+    "src/gameplay/**/*.ts",
+    "src/player-tools/**/*.ts",
+    "src/observability/**/*.ts",
+    "src/persistence/**/*.ts"
   ]
 }

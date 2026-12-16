@@ -7,6 +7,19 @@ import { EnterpriseRegistry } from "./company.js";
 import { SupportTicketService } from "./tickets.js";
 import { OperationService } from "../gameplay/operations.js";
 import { PaymentSandboxService } from "../gameplay/payment-sandbox.js";
+import { GameplayRewardLedger } from "../gameplay/rewards.js";
+import { VirtualAssetRegistry } from "../gameplay/virtual-assets.js";
+import { OperationStore } from "../gameplay/operation-store.js";
+import { VirtualJobManager } from "../player-tools/job-manager.js";
+import { PlayerJobScheduler } from "../player-tools/job-scheduler.js";
+import { PlayerCapabilityService } from "../player-tools/permissions.js";
+import { PlayerDeveloperApi } from "../player-tools/developer-api.js";
+import { EventQueryEngine } from "../observability/event-query.js";
+import type { StateStore } from "../persistence/state-store.js";
+import {
+  CURRENT_STATE_SCHEMA,
+  migrateState,
+} from "../persistence/migrations.js";
 
 export interface EnterpriseRuntimeOptions {
   backend: OfflineBackend;
@@ -15,6 +28,7 @@ export interface EnterpriseRuntimeOptions {
   security: SecurityControlPlane;
   serviceDefinitions: ServiceDefinition[];
   adminKey?: string;
+  stateStore?: StateStore;
   now?: () => number;
 }
 
@@ -24,17 +38,48 @@ export class EnterpriseRuntime {
   readonly maintenance: MaintenanceService;
   readonly operations: OperationService;
   readonly paymentSandbox: PaymentSandboxService;
+  readonly jobs: VirtualJobManager;
+  readonly jobScheduler: PlayerJobScheduler;
+  readonly assets: VirtualAssetRegistry;
+  readonly rewards: GameplayRewardLedger;
+  readonly capabilities: PlayerCapabilityService;
+  readonly eventQueries: EventQueryEngine;
+  readonly developerApi: PlayerDeveloperApi;
   private readonly now: () => number;
   private readonly adminKey: string;
+  private readonly stateStore?: StateStore;
   private readonly seenAlertIds = new Set<string>();
 
   constructor(private readonly options: EnterpriseRuntimeOptions) {
     this.now = options.now ?? (() => Date.now());
     this.adminKey = options.adminKey ?? "hackpay-local-admin";
+    this.stateStore = options.stateStore;
     this.registry = new EnterpriseRegistry(this.now);
     this.tickets = new SupportTicketService(this.now);
     this.maintenance = new MaintenanceService(this.now);
-    this.operations = new OperationService(this.now);
+    this.operations = new OperationService(
+      this.now,
+      options.stateStore
+        ? new OperationStore(options.stateStore, "operations", this.now)
+        : undefined,
+    );
+    this.jobs = new VirtualJobManager(this.now, options.stateStore, "jobs");
+    this.jobScheduler = new PlayerJobScheduler(this.jobs);
+    this.assets = new VirtualAssetRegistry(this.now);
+    this.rewards = new GameplayRewardLedger(this.now, options.stateStore);
+    this.capabilities = new PlayerCapabilityService();
+    this.capabilities.register({
+      identityId: "player-demo",
+      capabilities: [
+        "events:read",
+        "operations:read",
+        "operations:create",
+        "sandbox:read",
+      ],
+      maxPageSize: 25,
+      maxJobs: 10,
+      maxOperationBudget: 100,
+    });
     this.paymentSandbox = new PaymentSandboxService(
       this.now,
       options.security.soc,
@@ -42,6 +87,17 @@ export class EnterpriseRuntime {
     for (const definition of options.serviceDefinitions) {
       this.registry.registerService(definition);
     }
+    this.restoreState();
+    this.eventQueries = new EventQueryEngine(
+      () => options.security.soc.listEvents(),
+      () => options.mesh.getExchanges(),
+      () => true,
+    );
+    this.developerApi = new PlayerDeveloperApi(
+      this,
+      this.eventQueries,
+      this.capabilities,
+    );
   }
 
   getMerchantPortal(merchantId?: string) {
@@ -110,6 +166,19 @@ export class EnterpriseRuntime {
         "POST /v1/payments/{id}/refund",
       ],
       authentication: ["x-api-key", "x-checkout-token", "Idempotency-Key"],
+      apiVersions: ["v1"],
+      requestHeaders: [
+        "x-request-id",
+        "x-hackpay-correlation-id",
+        "Idempotency-Key",
+      ],
+      rateLimits: { publicRequestsPerMinute: 60, playerEventPageSize: 25 },
+      permissions: [
+        "payments:read",
+        "events:read",
+        "operations:read",
+        "sandbox:read",
+      ],
       examples: {
         createPayment: {
           command:
@@ -126,6 +195,24 @@ export class EnterpriseRuntime {
       },
       compatibility: "See docs/sdk-compatibility.md",
       testEnvironment: "OfflineBackend with deterministic local accounts",
+      changelog: [
+        {
+          version: "0.0.1",
+          changes: [
+            "checkout sessions",
+            "correlation IDs",
+            "offline test backend",
+          ],
+        },
+        {
+          version: "phase-5",
+          changes: [
+            "player event queries",
+            "persistent virtual operations",
+            "bounded jobs",
+          ],
+        },
+      ],
       errorCodes: [
         "unauthorized",
         "forbidden",
@@ -222,6 +309,9 @@ export class EnterpriseRuntime {
       maintenance: this.maintenance.list(),
       security: this.options.security.getStatus(),
       mesh: this.options.mesh.getTopology(),
+      jobs: this.jobs.list(),
+      virtualAssets: this.assets.list(),
+      rewards: this.rewards.list(),
     };
   }
 
@@ -249,6 +339,7 @@ export class EnterpriseRuntime {
       events: this.options.security.soc.listEvents(),
       alerts: this.options.security.soc.listAlerts(),
       incidents: this.options.security.incidents.list(),
+      query: this.eventQueries.query({ pageSize: 25 }),
     };
   }
 
@@ -260,6 +351,14 @@ export class EnterpriseRuntime {
       exchanges: this.options.mesh.getExchanges(),
       policies: this.options.security.policies.list(),
       firewall: this.options.security.firewall.getStatus(),
+      serviceHistory: Object.fromEntries(
+        this.registry
+          .listServices()
+          .map((service) => [
+            service.serviceId,
+            this.registry.getHistory(service.serviceId),
+          ]),
+      ),
     };
   }
 
@@ -279,6 +378,7 @@ export class EnterpriseRuntime {
       cases: this.options.security.forensics.listCases(),
       events: this.options.security.soc.listEvents(),
       incidents: this.options.security.incidents.list(),
+      eventQuery: this.eventQueries.query({ source: "security", pageSize: 25 }),
     };
   }
 
@@ -286,6 +386,9 @@ export class EnterpriseRuntime {
     return {
       operations: this.operations.refresh(),
       sandboxPayments: this.paymentSandbox.list(),
+      jobs: this.jobs.list(),
+      virtualAssets: this.assets.list(),
+      rewards: this.rewards.list(),
     };
   }
 
@@ -293,11 +396,89 @@ export class EnterpriseRuntime {
     this.syncFromMesh();
     this.maintenance.refresh();
     this.operations.refresh();
+    const dueJobs = this.jobs.due();
+    this.saveState();
     return {
       tickets: this.syncSecurityTickets(),
       serviceCount: this.registry.listServices().length,
       operations: this.operations.list().length,
+      dueJobs: dueJobs.length,
     };
+  }
+
+  createPlayerOperation(input: Parameters<OperationService["create"]>[0]) {
+    const capability = this.capabilities.require(
+      input.playerIdentityId,
+      "operations:create",
+    );
+    if (input.resourceBudget > capability.maxOperationBudget)
+      throw new Error("Operation budget exceeds player limit");
+    for (const resourceId of input.resourceIds) {
+      if (!this.assets.get(resourceId) && !resourceId.startsWith("virtual-")) {
+        throw new Error(`Unknown isolated gameplay resource: ${resourceId}`);
+      }
+    }
+    return this.operations.create(input);
+  }
+
+  createPlayerJob(input: Parameters<VirtualJobManager["create"]>[0]) {
+    const capability = this.capabilities.require(
+      input.ownerIdentityId,
+      "operations:create",
+    );
+    const ownedJobs = this.jobs
+      .list()
+      .filter((job) => job.ownerIdentityId === input.ownerIdentityId);
+    if (ownedJobs.length >= capability.maxJobs)
+      throw new Error("Player job limit exceeded");
+    return this.jobs.create(input);
+  }
+
+  getPlayerJobs(identityId: string) {
+    this.capabilities.require(identityId, "operations:read");
+    return this.jobs.list().filter((job) => job.ownerIdentityId === identityId);
+  }
+
+  saveState(): void {
+    if (!this.stateStore) return;
+    this.stateStore.set("enterprise", {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: {
+        registry: this.registry.exportState(),
+        tickets: this.tickets.exportState(),
+        maintenance: this.maintenance.exportState(),
+        virtualAssets: this.assets.exportState(),
+      },
+    });
+  }
+
+  private restoreState(): void {
+    const raw = this.stateStore?.get<unknown>("enterprise");
+    if (!raw) return;
+    try {
+      const state = migrateState<{
+        registry: ReturnType<EnterpriseRegistry["exportState"]>;
+        tickets: ReturnType<SupportTicketService["exportState"]>;
+        maintenance: ReturnType<MaintenanceService["exportState"]>;
+        virtualAssets: ReturnType<VirtualAssetRegistry["exportState"]>;
+      }>(
+        raw,
+        {
+          registry: this.registry.exportState(),
+          tickets: [],
+          maintenance: [],
+          virtualAssets: [],
+        },
+        this.now(),
+      );
+      this.registry.restoreState(state.data.registry);
+      this.tickets.restoreState(state.data.tickets);
+      this.maintenance.restoreState(state.data.maintenance);
+      this.assets.restore(state.data.virtualAssets);
+    } catch {
+      this.stateStore?.remove("enterprise");
+    }
   }
 
   private syncFromMesh(): void {
