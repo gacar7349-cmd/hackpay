@@ -80,10 +80,24 @@ test("merchant creation and idempotent payment creation", async () => {
   assert.equal(first.status, 201);
   assert.equal(second.status, 201);
   assert.equal(first.body.payment.paymentId, second.body.payment.paymentId);
+
+  const conflict = await request(
+    api,
+    "POST",
+    "/v1/payments",
+    {
+      order_id: "order-1",
+      amount: 126,
+      description: "VPN subscription",
+    },
+    headers,
+  );
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.body.error.code, "idempotency_conflict");
 });
 
 test("payment capture moves money and refund reverses it", async () => {
-  const { api, backend } = setup();
+  const { api, backend, service } = setup();
   const merchantResponse = await request(
     api,
     "POST",
@@ -121,6 +135,7 @@ test("payment capture moves money and refund reverses it", async () => {
     auth,
   );
   assert.equal(captured.body.payment.status, "paid");
+  assert.equal(service.getInternalState(paymentId), "SETTLED");
   assert.equal(backend.getAccount("buyer").balance, 800);
   assert.equal(backend.getAccount("merchant").balance, 200);
 
@@ -132,8 +147,20 @@ test("payment capture moves money and refund reverses it", async () => {
     auth,
   );
   assert.equal(refunded.body.payment.status, "refunded");
+  assert.equal(service.getInternalState(paymentId), "REFUNDED");
   assert.equal(backend.getAccount("buyer").balance, 1000);
   assert.equal(backend.getAccount("merchant").balance, 0);
+  const ledger = backend.getLedgerTransactions();
+  assert.equal(ledger.length, 2);
+  for (const transaction of ledger) {
+    const debits = transaction.postings
+      .filter((posting) => posting.direction === "debit")
+      .reduce((total, posting) => total + posting.amount, 0);
+    const credits = transaction.postings
+      .filter((posting) => posting.direction === "credit")
+      .reduce((total, posting) => total + posting.amount, 0);
+    assert.equal(debits, credits);
+  }
 });
 
 test("shop checkout session authorizes and captures through separate steps", async () => {
@@ -366,4 +393,11 @@ test("scenario engine varies the attack opportunity per payment", () => {
 
   assert.notEqual(first.kind, second.kind);
   assert.equal(engine.getAll().length, 2);
+
+  const active = engine.addEvidence("pay_a", "observe_http_request");
+  assert.equal(active.status, "active");
+  assert.equal(active.stage, "analysis");
+  const detected = engine.markDetected("pay_a", "request_integrity_mismatch");
+  assert.equal(detected.status, "detected");
+  assert.equal(engine.contain("pay_a").stage, "contained");
 });

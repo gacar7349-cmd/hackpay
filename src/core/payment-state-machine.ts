@@ -1,0 +1,48 @@
+export type PaymentInternalState =
+  | "CREATED"
+  | "PENDING"
+  | "REQUIRES_AUTHORIZATION"
+  | "AUTHORIZED"
+  | "PROCESSING"
+  | "SETTLEMENT_PENDING"
+  | "SETTLED"
+  | "PARTIALLY_REFUNDED"
+  | "REFUNDED"
+  | "DISPUTED"
+  | "CHARGEBACK"
+  | "EXPIRED"
+  | "CANCELLED"
+  | "FAILED"
+  | "QUARANTINED";
+
+const transitions: Record<PaymentInternalState, PaymentInternalState[]> = {
+  CREATED: ["PENDING", "CANCELLED"],
+  PENDING: ["REQUIRES_AUTHORIZATION", "AUTHORIZED", "EXPIRED", "CANCELLED"],
+  REQUIRES_AUTHORIZATION: ["AUTHORIZED", "FAILED", "EXPIRED", "CANCELLED"],
+  AUTHORIZED: ["PROCESSING", "EXPIRED", "CANCELLED", "QUARANTINED"],
+  PROCESSING: ["SETTLEMENT_PENDING", "AUTHORIZED", "FAILED", "QUARANTINED"],
+  SETTLEMENT_PENDING: ["SETTLED", "AUTHORIZED", "FAILED", "QUARANTINED"],
+  SETTLED: ["PARTIALLY_REFUNDED", "REFUNDED", "DISPUTED", "CHARGEBACK"],
+  PARTIALLY_REFUNDED: [
+    "PARTIALLY_REFUNDED",
+    "REFUNDED",
+    "DISPUTED",
+    "CHARGEBACK",
+  ],
+  REFUNDED: ["DISPUTED", "CHARGEBACK"],
+  DISPUTED: ["CHARGEBACK", "SETTLED", "REFUNDED"],
+  CHARGEBACK: [],
+  EXPIRED: [],
+  CANCELLED: [],
+  FAILED: ["PENDING", "REQUIRES_AUTHORIZATION", "CANCELLED"],
+  QUARANTINED: ["AUTHORIZED", "PROCESSING", "CANCELLED", "FAILED"],
+};
+
+export function assertPaymentTransition(
+  from: PaymentInternalState,
+  to: PaymentInternalState,
+): void {
+  if (!transitions[from].includes(to)) {
+    throw new Error(`Invalid payment state transition: ${from} -> ${to}`);
+  }
+}

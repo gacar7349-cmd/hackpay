@@ -2,6 +2,10 @@
 
 HackPay is an online-first payment gateway prototype for HackHub. The public API and transaction engine are designed for a future authoritative multiplayer backend, while the included `OfflineBackend` provides a local multi-account simulation for development and testing.
 
+Release `v0.0.1` establishes the financial core: integer currency units,
+balanced offline ledger postings, idempotency conflict detection and a private
+payment-processing state machine behind the public API status.
+
 ## Current mode
 
 The mod currently starts with an offline backend and exposes the simulated host `hackpay.test` through the HackHub `Http` and `Network` APIs. It does not claim to provide multiplayer support until the game creator exposes an authoritative server-side adapter.
@@ -30,6 +34,13 @@ npm run build
 ```
 
 `npm test` exercises merchant creation, idempotency, confirmation, capture, refund and authentication without launching HackHub.
+
+Amounts are integer units of the game's currency. Decimal amounts are rejected
+so that the offline ledger never relies on floating-point rounding.
+
+Technical compatibility and architecture notes are in
+[`docs/sdk-compatibility.md`](docs/sdk-compatibility.md) and
+[`docs/architecture.md`](docs/architecture.md).
 
 ## Simple extensions
 

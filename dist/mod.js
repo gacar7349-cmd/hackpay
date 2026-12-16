@@ -108,18 +108,75 @@ var Random = {
   }
 };
 
+// src/core/ledger.ts
+var DoubleEntryLedger = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "transactions", []);
+  }
+  post(input) {
+    if (!input.reference.trim())
+      throw new Error("Ledger reference is required");
+    if (input.postings.length < 2) {
+      throw new Error("A ledger transaction needs at least two postings");
+    }
+    let debits = 0;
+    let credits = 0;
+    for (const posting of input.postings) {
+      if (!posting.accountId.trim() || !Number.isSafeInteger(posting.amount)) {
+        throw new Error("Ledger postings require integer amounts and accounts");
+      }
+      if (posting.amount <= 0) {
+        throw new Error("Ledger posting amount must be greater than zero");
+      }
+      if (posting.direction === "debit") debits += posting.amount;
+      else credits += posting.amount;
+    }
+    if (debits !== credits) {
+      throw new Error("Ledger transaction is not balanced");
+    }
+    const transaction = {
+      transactionId: `ledger_${Random.id(14)}`,
+      reference: input.reference,
+      description: input.description,
+      postings: input.postings.map((posting) => ({ ...posting })),
+      createdAt: this.now()
+    };
+    this.transactions.push(transaction);
+    return cloneTransaction(transaction);
+  }
+  getTransactions() {
+    return this.transactions.map(cloneTransaction);
+  }
+  getTransactionByReference(reference) {
+    const transaction = this.transactions.find(
+      (candidate) => candidate.reference === reference
+    );
+    return transaction ? cloneTransaction(transaction) : void 0;
+  }
+};
+function cloneTransaction(transaction) {
+  return {
+    ...transaction,
+    postings: transaction.postings.map((posting) => ({ ...posting }))
+  };
+}
+
 // src/core/offline-backend.ts
 var OfflineBackend = class {
   constructor() {
     __publicField(this, "accounts", /* @__PURE__ */ new Map());
     __publicField(this, "transfers", /* @__PURE__ */ new Map());
+    __publicField(this, "ledger", new DoubleEntryLedger());
   }
   createAccount(account) {
     if (this.accounts.has(account.accountId)) {
       throw new Error(`Account already exists: ${account.accountId}`);
     }
-    if (!Number.isFinite(account.balance) || account.balance < 0) {
-      throw new Error("Account balance must be a non-negative number");
+    if (!Number.isSafeInteger(account.balance) || account.balance < 0) {
+      throw new Error(
+        "Account balance must be a non-negative integer in the smallest currency unit"
+      );
     }
     this.accounts.set(account.accountId, { ...account });
   }
@@ -142,6 +199,14 @@ var OfflineBackend = class {
     const to = this.accounts.get(input.toAccountId);
     if (!from || !to) throw new Error("Unknown source or destination account");
     if (from.balance < amount) throw new Error("Insufficient funds");
+    this.ledger.post({
+      reference: input.idempotencyKey ?? `transfer:${receiptId(input)}`,
+      description: input.description,
+      postings: [
+        { accountId: from.accountId, direction: "debit", amount },
+        { accountId: to.accountId, direction: "credit", amount }
+      ]
+    });
     from.balance = roundMoney(from.balance - amount);
     to.balance = roundMoney(to.balance + amount);
     const receipt = {
@@ -155,9 +220,47 @@ var OfflineBackend = class {
     if (input.idempotencyKey) this.transfers.set(input.idempotencyKey, receipt);
     return { ...receipt };
   }
+  getLedgerTransactions() {
+    return this.ledger.getTransactions();
+  }
 };
 function roundMoney(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  if (!Number.isSafeInteger(value)) {
+    throw new Error("Money must be an integer in the smallest currency unit");
+  }
+  return value;
+}
+function receiptId(input) {
+  return `${input.fromAccountId}:${input.toAccountId}:${input.amount}`;
+}
+
+// src/core/payment-state-machine.ts
+var transitions = {
+  CREATED: ["PENDING", "CANCELLED"],
+  PENDING: ["REQUIRES_AUTHORIZATION", "AUTHORIZED", "EXPIRED", "CANCELLED"],
+  REQUIRES_AUTHORIZATION: ["AUTHORIZED", "FAILED", "EXPIRED", "CANCELLED"],
+  AUTHORIZED: ["PROCESSING", "EXPIRED", "CANCELLED", "QUARANTINED"],
+  PROCESSING: ["SETTLEMENT_PENDING", "AUTHORIZED", "FAILED", "QUARANTINED"],
+  SETTLEMENT_PENDING: ["SETTLED", "AUTHORIZED", "FAILED", "QUARANTINED"],
+  SETTLED: ["PARTIALLY_REFUNDED", "REFUNDED", "DISPUTED", "CHARGEBACK"],
+  PARTIALLY_REFUNDED: [
+    "PARTIALLY_REFUNDED",
+    "REFUNDED",
+    "DISPUTED",
+    "CHARGEBACK"
+  ],
+  REFUNDED: ["DISPUTED", "CHARGEBACK"],
+  DISPUTED: ["CHARGEBACK", "SETTLED", "REFUNDED"],
+  CHARGEBACK: [],
+  EXPIRED: [],
+  CANCELLED: [],
+  FAILED: ["PENDING", "REQUIRES_AUTHORIZATION", "CANCELLED"],
+  QUARANTINED: ["AUTHORIZED", "PROCESSING", "CANCELLED", "FAILED"]
+};
+function assertPaymentTransition(from, to) {
+  if (!transitions[from].includes(to)) {
+    throw new Error(`Invalid payment state transition: ${from} -> ${to}`);
+  }
 }
 
 // src/core/payment-service.ts
@@ -177,6 +280,7 @@ var PaymentService = class {
     __publicField(this, "merchants", /* @__PURE__ */ new Map());
     __publicField(this, "payments", /* @__PURE__ */ new Map());
     __publicField(this, "idempotency", /* @__PURE__ */ new Map());
+    __publicField(this, "internalStates", /* @__PURE__ */ new Map());
     __publicField(this, "checkoutSessions", /* @__PURE__ */ new Map());
   }
   registerMerchant(input) {
@@ -222,21 +326,34 @@ var PaymentService = class {
     const merchant = this.merchants.get(input.merchantId);
     if (!merchant)
       throw new PaymentError("unknown_merchant", "Merchant not found", 404);
-    if (input.idempotencyKey) {
-      const existingId = this.idempotency.get(
-        `${input.merchantId}:${input.idempotencyKey}`
-      );
-      if (existingId) return this.getPaymentOrThrow(existingId);
-    }
-    const amount = roundMoney(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
       throw new PaymentError(
         "invalid_amount",
-        "Amount must be greater than zero"
+        "Amount must be a positive integer in the smallest currency unit"
       );
     }
+    const amount = roundMoney(input.amount);
     if (!input.orderId?.trim()) {
       throw new PaymentError("invalid_order", "Order ID is required");
+    }
+    const fingerprint = JSON.stringify({
+      orderId: input.orderId.trim(),
+      amount,
+      description: input.description?.trim() || "HackPay payment"
+    });
+    if (input.idempotencyKey) {
+      const key = `${input.merchantId}:${input.idempotencyKey}`;
+      const existing = this.idempotency.get(key);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new PaymentError(
+            "idempotency_conflict",
+            "Idempotency key was already used with different payment data",
+            409
+          );
+        }
+        return this.getPaymentOrThrow(existing.paymentId);
+      }
     }
     const timestamp = this.now();
     const payment = {
@@ -251,11 +368,12 @@ var PaymentService = class {
       idempotencyKey: input.idempotencyKey
     };
     this.payments.set(payment.paymentId, payment);
+    this.internalStates.set(payment.paymentId, "PENDING");
     if (input.idempotencyKey) {
-      this.idempotency.set(
-        `${input.merchantId}:${input.idempotencyKey}`,
-        payment.paymentId
-      );
+      this.idempotency.set(`${input.merchantId}:${input.idempotencyKey}`, {
+        paymentId: payment.paymentId,
+        fingerprint
+      });
     }
     this.extensions.emit({
       name: "payment.created",
@@ -340,6 +458,7 @@ var PaymentService = class {
     if (!this.backend.getAccount(buyerAccountId)) {
       throw new PaymentError("unknown_account", "Buyer account does not exist");
     }
+    this.transition(payment.paymentId, "AUTHORIZED");
     payment.buyerAccountId = buyerAccountId;
     payment.status = "authorized";
     payment.updatedAt = this.now();
@@ -375,6 +494,7 @@ var PaymentService = class {
         403
       );
     }
+    this.transition(payment.paymentId, "PROCESSING");
     payment.status = "processing";
     payment.updatedAt = this.now();
     payment.settlementAccountId = decision.settlementAccountId ?? merchant.settlementAccountId;
@@ -385,6 +505,7 @@ var PaymentService = class {
     });
     let transfer;
     try {
+      this.transition(payment.paymentId, "SETTLEMENT_PENDING");
       transfer = this.backend.transfer({
         fromAccountId: payment.buyerAccountId,
         toAccountId: payment.settlementAccountId,
@@ -393,10 +514,12 @@ var PaymentService = class {
         idempotencyKey: `capture:${payment.paymentId}`
       });
     } catch (error) {
+      this.transition(payment.paymentId, "AUTHORIZED");
       payment.status = "authorized";
       payment.updatedAt = this.now();
       throw error;
     }
+    this.transition(payment.paymentId, "SETTLED");
     payment.transferId = transfer.transferId;
     payment.status = "paid";
     payment.updatedAt = this.now();
@@ -431,6 +554,7 @@ var PaymentService = class {
       description: `HackPay refund ${payment.paymentId}`,
       idempotencyKey: `refund:${payment.paymentId}`
     });
+    this.transition(payment.paymentId, "REFUNDED");
     payment.refundTransferId = transfer.transferId;
     payment.status = "refunded";
     payment.updatedAt = this.now();
@@ -449,6 +573,9 @@ var PaymentService = class {
     return [...this.checkoutSessions.values()].map((session) => ({
       ...session
     }));
+  }
+  getInternalState(paymentId) {
+    return this.internalStates.get(paymentId);
   }
   findSessionByPayment(paymentId) {
     return [...this.checkoutSessions.values()].find(
@@ -475,6 +602,19 @@ var PaymentService = class {
     const payment = this.payments.get(paymentId);
     if (!payment) throw new PaymentError("not_found", "Payment not found", 404);
     return payment;
+  }
+  transition(paymentId, to) {
+    const from = this.internalStates.get(paymentId);
+    if (!from) throw new PaymentError("not_found", "Payment not found", 404);
+    try {
+      assertPaymentTransition(from, to);
+    } catch (error) {
+      throw new PaymentError(
+        "invalid_state",
+        error instanceof Error ? error.message : "Invalid payment state"
+      );
+    }
+    this.internalStates.set(paymentId, to);
   }
 };
 
@@ -914,37 +1054,58 @@ var SCENARIOS = [
     kind: "replay",
     title: "Duplicate checkout attempt",
     clue: "An earlier payment request may be sent again with a fresh timestamp.",
-    difficulty: "medium"
+    difficulty: "medium",
+    zone: "PUBLIC_EDGE",
+    prerequisites: ["observe_http_request", "obtain_idempotency_key"],
+    consequences: [
+      "duplicate_request_recorded",
+      "payment_remains_single_settlement"
+    ]
   },
   {
     kind: "amount_tampering",
     title: "Changed amount in transit",
     clue: "The displayed total and the signed order total may no longer match.",
-    difficulty: "high"
+    difficulty: "high",
+    zone: "APPLICATION",
+    prerequisites: ["observe_checkout", "compare_order_and_payment"],
+    consequences: ["payment_quarantined", "merchant_review_required"]
   },
   {
     kind: "fake_webhook",
     title: "Forged merchant callback",
     clue: "A shop may receive a payment callback without a valid signature.",
-    difficulty: "high"
+    difficulty: "high",
+    zone: "DMZ",
+    prerequisites: ["discover_webhook_endpoint", "obtain_old_callback"],
+    consequences: ["webhook_rejected", "merchant_security_alert"]
   },
   {
     kind: "http_interception",
     title: "Checkout traffic interception",
     clue: "A proxy is holding a payment request before it reaches HackPay.",
-    difficulty: "medium"
+    difficulty: "medium",
+    zone: "PUBLIC_EDGE",
+    prerequisites: ["reach_player_proxy", "observe_http_request"],
+    consequences: ["request_delayed", "integrity_check_required"]
   },
   {
     kind: "credential_leak",
     title: "Merchant credential exposure",
     clue: "A merchant key may appear in a public request or a debug log.",
-    difficulty: "critical"
+    difficulty: "critical",
+    zone: "INTERNAL_SERVICES",
+    prerequisites: ["discover_debug_surface", "correlate_merchant_identity"],
+    consequences: ["key_rotation_required", "merchant_access_review"]
   },
   {
     kind: "database_tampering",
     title: "Payment record changed",
     clue: "A stored order state no longer matches the network transaction.",
-    difficulty: "critical"
+    difficulty: "critical",
+    zone: "RESTRICTED_FINANCIAL",
+    prerequisites: ["reach_database_segment", "obtain_write_capability"],
+    consequences: ["ledger_reconciliation_required", "settlement_quarantined"]
   }
 ];
 var ScenarioEngine = class {
@@ -952,32 +1113,133 @@ var ScenarioEngine = class {
     this.now = now;
     this.random = random;
     __publicField(this, "scenarios", /* @__PURE__ */ new Map());
+    __publicField(this, "assets", /* @__PURE__ */ new Map());
+    this.registerDefaultAssets();
   }
   issueForPayment(payment) {
     const existing = this.scenarios.get(payment.paymentId);
-    if (existing) return { ...existing };
-    const template = SCENARIOS[Math.floor(this.random() * SCENARIOS.length)];
+    if (existing) return cloneScenario(existing);
+    const eligible = SCENARIOS.filter(
+      (scenario2) => this.assetsFor(scenario2.zone).length
+    );
+    const preferred = payment.amount >= 5e3 ? eligible.filter(
+      (scenario2) => [
+        "amount_tampering",
+        "database_tampering",
+        "credential_leak"
+      ].includes(scenario2.kind)
+    ) : eligible;
+    const pool = preferred.length ? preferred : eligible;
+    const template = pool[Math.floor(this.random() * pool.length)];
     const scenario = {
       ...template,
       scenarioId: `scenario_${Random.id(10)}`,
       paymentId: payment.paymentId,
       variation: 1 + Math.floor(this.random() * 5),
-      issuedAt: this.now()
+      issuedAt: this.now(),
+      status: "available",
+      stage: "reconnaissance",
+      evidence: [],
+      prerequisites: [...template.prerequisites],
+      consequences: [...template.consequences]
     };
     this.scenarios.set(payment.paymentId, scenario);
-    return { ...scenario };
+    return cloneScenario(scenario);
+  }
+  registerAsset(asset) {
+    this.assets.set(asset.assetId, {
+      ...asset,
+      controls: [...asset.controls]
+    });
+  }
+  addEvidence(paymentId, evidence) {
+    const scenario = this.requireScenario(paymentId);
+    if (!scenario.evidence.includes(evidence)) scenario.evidence.push(evidence);
+    scenario.status = "active";
+    if (scenario.stage === "reconnaissance") scenario.stage = "analysis";
+    else if (scenario.stage === "analysis") scenario.stage = "access";
+    else if (scenario.stage === "access") scenario.stage = "impact";
+    return cloneScenario(scenario);
+  }
+  markDetected(paymentId, evidence) {
+    this.addEvidence(paymentId, evidence);
+    const scenario = this.requireScenario(paymentId);
+    scenario.status = "detected";
+    scenario.stage = "investigation";
+    return cloneScenario(scenario);
+  }
+  contain(paymentId) {
+    const scenario = this.requireScenario(paymentId);
+    if (scenario.status !== "detected") {
+      throw new Error("A scenario must be detected before it can be contained");
+    }
+    scenario.status = "contained";
+    scenario.stage = "contained";
+    return cloneScenario(scenario);
   }
   getForPayment(paymentId) {
     const scenario = this.scenarios.get(paymentId);
-    return scenario ? { ...scenario } : void 0;
+    return scenario ? cloneScenario(scenario) : void 0;
   }
   getAll() {
-    return [...this.scenarios.values()].map((scenario) => ({ ...scenario }));
+    return [...this.scenarios.values()].map(cloneScenario);
+  }
+  getAssets() {
+    return [...this.assets.values()].map((asset) => ({
+      ...asset,
+      controls: [...asset.controls]
+    }));
   }
   clear() {
     this.scenarios.clear();
   }
+  assetsFor(zone) {
+    return [...this.assets.values()].filter((asset) => asset.zone === zone);
+  }
+  requireScenario(paymentId) {
+    const scenario = this.scenarios.get(paymentId);
+    if (!scenario) throw new Error(`No security scenario for ${paymentId}`);
+    return scenario;
+  }
+  registerDefaultAssets() {
+    this.registerAsset({
+      assetId: "asset-public-api",
+      hostname: "api.hackpay.test",
+      zone: "PUBLIC_EDGE",
+      service: "http",
+      controls: ["rate_limit", "idempotency", "request_audit"]
+    });
+    this.registerAsset({
+      assetId: "asset-shop-webhook",
+      hostname: "shop-demo.test",
+      zone: "DMZ",
+      service: "http-webhook",
+      controls: ["signature_verification", "replay_window"]
+    });
+    this.registerAsset({
+      assetId: "asset-payment-app",
+      hostname: "payments.hackpay.test",
+      zone: "APPLICATION",
+      service: "payment-api",
+      controls: ["merchant_auth", "state_machine", "amount_integrity"]
+    });
+    this.registerAsset({
+      assetId: "asset-ledger",
+      hostname: "ledger.hackpay.test",
+      zone: "RESTRICTED_FINANCIAL",
+      service: "ledger",
+      controls: ["double_entry", "reconciliation", "least_privilege"]
+    });
+  }
 };
+function cloneScenario(scenario) {
+  return {
+    ...scenario,
+    prerequisites: [...scenario.prerequisites],
+    evidence: [...scenario.evidence],
+    consequences: [...scenario.consequences]
+  };
+}
 
 // src/core/webhooks.ts
 async function signWebhook(payload, secret) {

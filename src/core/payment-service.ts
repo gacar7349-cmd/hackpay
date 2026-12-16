@@ -1,6 +1,10 @@
 import { Random } from "./random.js";
 import { roundMoney } from "./offline-backend.js";
 import { ExtensionHost } from "./extensions.js";
+import {
+  assertPaymentTransition,
+  type PaymentInternalState,
+} from "./payment-state-machine.js";
 import type {
   CheckoutSession,
   Merchant,
@@ -22,7 +26,11 @@ export class PaymentError extends Error {
 export class PaymentService {
   private readonly merchants = new Map<string, Merchant>();
   private readonly payments = new Map<string, Payment>();
-  private readonly idempotency = new Map<string, string>();
+  private readonly idempotency = new Map<
+    string,
+    { paymentId: string; fingerprint: string }
+  >();
+  private readonly internalStates = new Map<string, PaymentInternalState>();
   private readonly checkoutSessions = new Map<string, CheckoutSession>();
 
   constructor(
@@ -89,22 +97,34 @@ export class PaymentService {
     if (!merchant)
       throw new PaymentError("unknown_merchant", "Merchant not found", 404);
 
-    if (input.idempotencyKey) {
-      const existingId = this.idempotency.get(
-        `${input.merchantId}:${input.idempotencyKey}`,
-      );
-      if (existingId) return this.getPaymentOrThrow(existingId);
-    }
-
-    const amount = roundMoney(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
       throw new PaymentError(
         "invalid_amount",
-        "Amount must be greater than zero",
+        "Amount must be a positive integer in the smallest currency unit",
       );
     }
+    const amount = roundMoney(input.amount);
     if (!input.orderId?.trim()) {
       throw new PaymentError("invalid_order", "Order ID is required");
+    }
+    const fingerprint = JSON.stringify({
+      orderId: input.orderId.trim(),
+      amount,
+      description: input.description?.trim() || "HackPay payment",
+    });
+    if (input.idempotencyKey) {
+      const key = `${input.merchantId}:${input.idempotencyKey}`;
+      const existing = this.idempotency.get(key);
+      if (existing) {
+        if (existing.fingerprint !== fingerprint) {
+          throw new PaymentError(
+            "idempotency_conflict",
+            "Idempotency key was already used with different payment data",
+            409,
+          );
+        }
+        return this.getPaymentOrThrow(existing.paymentId);
+      }
     }
 
     const timestamp = this.now();
@@ -120,11 +140,12 @@ export class PaymentService {
       idempotencyKey: input.idempotencyKey,
     };
     this.payments.set(payment.paymentId, payment);
+    this.internalStates.set(payment.paymentId, "PENDING");
     if (input.idempotencyKey) {
-      this.idempotency.set(
-        `${input.merchantId}:${input.idempotencyKey}`,
-        payment.paymentId,
-      );
+      this.idempotency.set(`${input.merchantId}:${input.idempotencyKey}`, {
+        paymentId: payment.paymentId,
+        fingerprint,
+      });
     }
     this.extensions.emit({
       name: "payment.created",
@@ -228,6 +249,7 @@ export class PaymentService {
       throw new PaymentError("unknown_account", "Buyer account does not exist");
     }
 
+    this.transition(payment.paymentId, "AUTHORIZED");
     payment.buyerAccountId = buyerAccountId;
     payment.status = "authorized";
     payment.updatedAt = this.now();
@@ -267,6 +289,7 @@ export class PaymentService {
       );
     }
 
+    this.transition(payment.paymentId, "PROCESSING");
     payment.status = "processing";
     payment.updatedAt = this.now();
     payment.settlementAccountId =
@@ -278,6 +301,7 @@ export class PaymentService {
     });
     let transfer;
     try {
+      this.transition(payment.paymentId, "SETTLEMENT_PENDING");
       transfer = this.backend.transfer({
         fromAccountId: payment.buyerAccountId,
         toAccountId: payment.settlementAccountId,
@@ -286,10 +310,12 @@ export class PaymentService {
         idempotencyKey: `capture:${payment.paymentId}`,
       });
     } catch (error) {
+      this.transition(payment.paymentId, "AUTHORIZED");
       payment.status = "authorized";
       payment.updatedAt = this.now();
       throw error;
     }
+    this.transition(payment.paymentId, "SETTLED");
     payment.transferId = transfer.transferId;
     payment.status = "paid";
     payment.updatedAt = this.now();
@@ -327,6 +353,7 @@ export class PaymentService {
       description: `HackPay refund ${payment.paymentId}`,
       idempotencyKey: `refund:${payment.paymentId}`,
     });
+    this.transition(payment.paymentId, "REFUNDED");
     payment.refundTransferId = transfer.transferId;
     payment.status = "refunded";
     payment.updatedAt = this.now();
@@ -347,6 +374,10 @@ export class PaymentService {
     return [...this.checkoutSessions.values()].map((session) => ({
       ...session,
     }));
+  }
+
+  getInternalState(paymentId: string): PaymentInternalState | undefined {
+    return this.internalStates.get(paymentId);
   }
 
   private findSessionByPayment(paymentId: string): CheckoutSession | undefined {
@@ -380,5 +411,19 @@ export class PaymentService {
     const payment = this.payments.get(paymentId);
     if (!payment) throw new PaymentError("not_found", "Payment not found", 404);
     return payment;
+  }
+
+  private transition(paymentId: string, to: PaymentInternalState): void {
+    const from = this.internalStates.get(paymentId);
+    if (!from) throw new PaymentError("not_found", "Payment not found", 404);
+    try {
+      assertPaymentTransition(from, to);
+    } catch (error) {
+      throw new PaymentError(
+        "invalid_state",
+        error instanceof Error ? error.message : "Invalid payment state",
+      );
+    }
+    this.internalStates.set(paymentId, to);
   }
 }

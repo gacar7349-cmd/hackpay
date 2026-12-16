@@ -1,16 +1,20 @@
 import { Random } from "./random.js";
+import { DoubleEntryLedger, type LedgerTransaction } from "./ledger.js";
 import type { Account, PaymentBackend, TransferReceipt } from "./types.js";
 
 export class OfflineBackend implements PaymentBackend {
   private readonly accounts = new Map<string, Account>();
   private readonly transfers = new Map<string, TransferReceipt>();
+  private readonly ledger = new DoubleEntryLedger();
 
   createAccount(account: Account): void {
     if (this.accounts.has(account.accountId)) {
       throw new Error(`Account already exists: ${account.accountId}`);
     }
-    if (!Number.isFinite(account.balance) || account.balance < 0) {
-      throw new Error("Account balance must be a non-negative number");
+    if (!Number.isSafeInteger(account.balance) || account.balance < 0) {
+      throw new Error(
+        "Account balance must be a non-negative integer in the smallest currency unit",
+      );
     }
     this.accounts.set(account.accountId, { ...account });
   }
@@ -43,6 +47,15 @@ export class OfflineBackend implements PaymentBackend {
     if (!from || !to) throw new Error("Unknown source or destination account");
     if (from.balance < amount) throw new Error("Insufficient funds");
 
+    this.ledger.post({
+      reference: input.idempotencyKey ?? `transfer:${receiptId(input)}`,
+      description: input.description,
+      postings: [
+        { accountId: from.accountId, direction: "debit", amount },
+        { accountId: to.accountId, direction: "credit", amount },
+      ],
+    });
+
     from.balance = roundMoney(from.balance - amount);
     to.balance = roundMoney(to.balance + amount);
 
@@ -57,8 +70,23 @@ export class OfflineBackend implements PaymentBackend {
     if (input.idempotencyKey) this.transfers.set(input.idempotencyKey, receipt);
     return { ...receipt };
   }
+
+  getLedgerTransactions(): LedgerTransaction[] {
+    return this.ledger.getTransactions();
+  }
 }
 
 export function roundMoney(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+  if (!Number.isSafeInteger(value)) {
+    throw new Error("Money must be an integer in the smallest currency unit");
+  }
+  return value;
+}
+
+function receiptId(input: {
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+}): string {
+  return `${input.fromAccountId}:${input.toAccountId}:${input.amount}`;
 }
