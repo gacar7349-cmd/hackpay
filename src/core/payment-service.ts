@@ -86,6 +86,19 @@ export class PaymentService {
     return undefined;
   }
 
+  getMerchants(): Merchant[] {
+    return [...this.merchants.values()].map((merchant) => ({ ...merchant }));
+  }
+
+  rotateMerchantApiKey(merchantId: string): Merchant {
+    const merchant = this.merchants.get(merchantId);
+    if (!merchant) {
+      throw new PaymentError("not_found", "Merchant not found", 404);
+    }
+    merchant.apiKey = `hp_test_${Random.id(24)}`;
+    return { ...merchant };
+  }
+
   createPayment(input: {
     merchantId: string;
     orderId: string;
@@ -368,6 +381,10 @@ export class PaymentService {
   getPayment(paymentId: string): Payment | undefined {
     const payment = this.payments.get(paymentId);
     return payment ? { ...payment } : undefined;
+  }
+
+  getPayments(): Payment[] {
+    return [...this.payments.values()].map((payment) => ({ ...payment }));
   }
 
   getCheckoutSessions(): CheckoutSession[] {

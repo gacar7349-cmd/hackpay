@@ -40,6 +40,13 @@ the game reports a firewall for the target IP. IDS, IPS, SIEM, forensics and
 incident response remain local mod simulation until the creator exposes an
 authoritative security API.
 
+Phase 4 adds an enterprise application ecosystem. Eight in-game websites, six
+desktop apps and three phone apps read the shared `EnterpriseRuntime`, which
+also models synthetic employees, service operations, support tickets,
+maintenance windows, bounded cyber operations and an isolated payment sandbox.
+The applications are native SDK registrations; employee operations, tickets,
+virtual attacks and the sandbox are mod-owned simulations.
+
 ## Local development
 
 ```bash
@@ -258,3 +265,16 @@ The Phase 3 security model is documented in
 [`docs/native-game-integration.md`](docs/native-game-integration.md),
 [`docs/advanced-gameplay.md`](docs/advanced-gameplay.md) and
 [`docs/performance.md`](docs/performance.md).
+
+The Phase 4 application and gameplay model is documented in
+[`docs/application-architecture.md`](docs/application-architecture.md),
+[`docs/website-development.md`](docs/website-development.md),
+[`docs/desktop-applications.md`](docs/desktop-applications.md),
+[`docs/mobile-applications.md`](docs/mobile-applications.md),
+[`docs/enterprise-simulation.md`](docs/enterprise-simulation.md),
+[`docs/cyber-operations.md`](docs/cyber-operations.md),
+[`docs/payment-sandbox.md`](docs/payment-sandbox.md),
+[`docs/player-scripting.md`](docs/player-scripting.md),
+[`docs/adaptive-security.md`](docs/adaptive-security.md),
+[`docs/gameplay-economy.md`](docs/gameplay-economy.md) and
+[`docs/multiplayer-architecture.md`](docs/multiplayer-architecture.md).

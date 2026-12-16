@@ -12,6 +12,12 @@ subset of:
 - incident containment and recovery;
 - long-running operations with resource and risk budgets.
 
+Phase 4 implements the bounded foundation for these missions. An operation has
+an identity, resources, prerequisites, evidence, expiry and a deterministic
+budget. The payment sandbox can quarantine synthetic integrity anomalies and
+send correlated SIEM evidence without changing any account balance. Enterprise
+support tickets turn unresolved alerts into a readable operational workflow.
+
 The scenario engine remains a source of varied clues, not a success oracle.
 The SIEM and incident systems now provide the stateful prerequisites and
 consequences that a mission can inspect. A mission must prove its own

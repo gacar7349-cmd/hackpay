@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: dark; font-family: Inter, Arial, sans-serif; background: #10131d; color: #eef2ff; }
+    body { margin: 0; padding: 28px; background: linear-gradient(135deg, #12182a, #17132a); min-height: 100vh; }
+    header { border-bottom: 1px solid #3e4b70; margin-bottom: 18px; padding-bottom: 14px; }
+    h1 { margin: 0 0 6px; font-size: 24px; } p { color: #aeb9d8; }
+    button { background: #5268d8; color: white; border: 0; border-radius: 6px; padding: 9px 13px; margin-right: 8px; cursor: pointer; }
+    button.secondary { background: #27314c; } button:hover { filter: brightness(1.15); }
+    pre { white-space: pre-wrap; background: #0a0d16; border: 1px solid #303b5e; border-radius: 8px; padding: 14px; overflow: auto; }
+    .badge { display: inline-block; color: #9ff0c0; background: #163d30; border-radius: 999px; padding: 3px 9px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header><span class="badge">HACKPAY CORPORATE</span><h1>Enterprise Portal</h1><p>Shared offline runtime • creator-online contract</p></header>
+  <label>Admin key (admin portal only): <input id="access" type="password" placeholder="optional" /></label>
+  <button onclick="refreshPortal()">Refresh data</button>
+  <button class="secondary" onclick="rotateKey()">Rotate merchant key</button>
+  <button class="secondary" onclick="submitTicket()">Create support ticket</button>
+  <button class="secondary" onclick="clearPortal()">Clear view</button>
+  <pre id="output">Loading…</pre>
+  <script>
+    function show(value) { document.getElementById('output').textContent = JSON.stringify(value, null, 2); }
+    function refreshPortal() {
+      try { show(typeof getPortalData === 'function' ? getPortalData(document.getElementById('access').value) : { error: 'Portal export unavailable' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function rotateKey() {
+      try { show(typeof rotateMerchantKey === 'function' ? rotateMerchantKey() : { error: 'Key rotation is only available in the merchant portal' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function submitTicket() {
+      try { show(typeof window.createTicket === 'function' ? window.createTicket() : { error: 'Ticket creation is only available in the support portal' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function clearPortal() { document.getElementById('output').textContent = ''; }
+    refreshPortal();
+  </script>
+</body>
+</html>

@@ -88,6 +88,20 @@ The security control plane is administrative and bounded. It can stop a
 service flow or rotate a simulated identity, but it cannot alter the
 double-entry ledger except by preventing a payment operation from reaching it.
 
+## Phase 4 enterprise and applications
+
+`src/enterprise/runtime.ts` composes the existing payment, mesh and security
+systems into one read/write boundary for the application ecosystem. Websites,
+desktop apps and phone apps are thin SDK registration classes; synthetic
+employees, support tickets and maintenance windows are held in bounded local
+registries. `src/gameplay/operations.ts` and
+`src/gameplay/payment-sandbox.ts` provide isolated virtual operations and
+payment-integrity exercises without touching the ledger.
+
+The application layer may expose service health, support and security state,
+but it cannot bypass API authentication, payment state transitions,
+idempotency or financial posting rules.
+
 ## Online boundary
 
 `src/online/online-backend.ts` contains the creator integration contract. A

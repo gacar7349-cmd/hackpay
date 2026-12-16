@@ -28,6 +28,10 @@ https://docs.hotbunny.dev/hackhub/.
 | In-game scripting    | SDK TypeScript/JavaScript mod code                                                            | Used for the mod implementation                                             | No proof that arbitrary player scripts can call this mod's private objects        |
 | Multiplayer ledger   | No authoritative creator backend in the Content SDK                                           | `CreatorOnlineBackend` defines an adapter contract                          | Not implemented and must not be presented as working multiplayer support          |
 | Online World systems | Game features such as heat, police, IDS, crews and PvP                                        | No direct calls currently made                                              | Native availability for community mods must be confirmed per API/event            |
+| Websites             | `Website`, `RegisterWebsite`, `WebsitePageDefinition`, HTML assets and exports                | Eight HackPay corporate sites                                               | Native in-game WebView; not an external internet server                           |
+| Desktop applications | `App`, `RegisterApp`, `DefaultSize`, `Store`/`Unlocked`                                       | Sentinel, Network Manager, Finance, Forensics, Admin and Service Desk       | Native app registration; data is supplied by the local enterprise runtime         |
+| Phone applications   | `PhoneApp`, `RegisterPhoneApp` and mobile WebView                                             | Wallet, Authenticator and Security Mobile                                   | Native phone app registration; financial writes remain server-controlled          |
+| Desktop widgets      | `Desktop.addWidget`                                                                           | Reserved for a future compact status widget                                 | Officially typed but not required by Phase 4                                      |
 
 ## Important conclusions
 
@@ -49,6 +53,12 @@ https://docs.hotbunny.dev/hackhub/.
 - The official building guide states that mods do not run in multiplayer. A
   future creator-side adapter is required before shared-world financial state
   can be considered authoritative.
+- The Phase 4 websites and applications use official SDK registration surfaces.
+  Their business data comes from a mod-owned `EnterpriseRuntime`; this is not
+  a native employee, CRM or multiplayer service.
+- The installed declarations contain no native community-mod API for heat,
+  police, IDS/IPS, attack records, rootkits, backdoors, crews or bug bounties.
+  Phase 4 therefore keeps those as creator integration contracts.
 
 ## Verification commands
 

@@ -33,7 +33,7 @@ __export(index_exports, {
   default: () => HackPayMod
 });
 module.exports = __toCommonJS(index_exports);
-var import_hackhub_content_sdk2 = require("@hotbunny/hackhub-content-sdk");
+var import_hackhub_content_sdk5 = require("@hotbunny/hackhub-content-sdk");
 
 // src/core/extensions.ts
 function defineHackPayExtension(id, setup) {
@@ -322,6 +322,17 @@ var PaymentService = class {
     }
     return void 0;
   }
+  getMerchants() {
+    return [...this.merchants.values()].map((merchant) => ({ ...merchant }));
+  }
+  rotateMerchantApiKey(merchantId) {
+    const merchant = this.merchants.get(merchantId);
+    if (!merchant) {
+      throw new PaymentError("not_found", "Merchant not found", 404);
+    }
+    merchant.apiKey = `hp_test_${Random.id(24)}`;
+    return { ...merchant };
+  }
   createPayment(input) {
     const merchant = this.merchants.get(input.merchantId);
     if (!merchant)
@@ -568,6 +579,9 @@ var PaymentService = class {
   getPayment(paymentId) {
     const payment = this.payments.get(paymentId);
     return payment ? { ...payment } : void 0;
+  }
+  getPayments() {
+    return [...this.payments.values()].map((payment) => ({ ...payment }));
   }
   getCheckoutSessions() {
     return [...this.checkoutSessions.values()].map((session) => ({
@@ -2655,6 +2669,1051 @@ function createTransactionLabExtension(options = {}) {
   });
 }
 
+// src/enterprise/maintenance.ts
+var MaintenanceService = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "windows", /* @__PURE__ */ new Map());
+  }
+  schedule(input) {
+    if (input.endsAt <= input.startsAt)
+      throw new Error("Maintenance end must be after start");
+    const window = {
+      ...input,
+      maintenanceId: `maint_${Random.id(10)}`,
+      status: "scheduled"
+    };
+    this.windows.set(window.maintenanceId, window);
+    return { ...window };
+  }
+  refresh() {
+    const at = this.now();
+    for (const window of this.windows.values()) {
+      if (window.status === "cancelled" || window.status === "completed")
+        continue;
+      if (at >= window.endsAt) window.status = "completed";
+      else if (at >= window.startsAt) window.status = "active";
+    }
+    return this.list();
+  }
+  cancel(maintenanceId) {
+    const window = this.windows.get(maintenanceId);
+    if (!window)
+      throw new Error(`Unknown maintenance window: ${maintenanceId}`);
+    if (window.status === "completed")
+      throw new Error("Completed maintenance cannot be cancelled");
+    window.status = "cancelled";
+  }
+  list() {
+    return [...this.windows.values()].map((window) => ({ ...window }));
+  }
+};
+
+// src/enterprise/company.ts
+var EnterpriseRegistry = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "employees", /* @__PURE__ */ new Map());
+    __publicField(this, "services", /* @__PURE__ */ new Map());
+    __publicField(this, "activities", []);
+    this.registerDefaultEmployees();
+  }
+  registerService(definition) {
+    if (this.services.has(definition.serviceId)) return;
+    this.services.set(definition.serviceId, {
+      serviceId: definition.serviceId,
+      hostname: definition.hostname,
+      zone: definition.zone,
+      version: definition.version,
+      configurationVersion: 1,
+      status: "online",
+      securityState: "normal",
+      dependencies: [...definition.dependencies],
+      capacity: definition.capacity,
+      queueDepth: 0,
+      activeRequests: 0,
+      updatedAt: this.now()
+    });
+  }
+  registerEmployee(employee) {
+    if (this.employees.has(employee.employeeId)) {
+      throw new Error(`Employee already registered: ${employee.employeeId}`);
+    }
+    this.employees.set(employee.employeeId, cloneEmployee(employee));
+  }
+  listEmployees() {
+    return [...this.employees.values()].map(cloneEmployee);
+  }
+  getEmployee(employeeId) {
+    const employee = this.employees.get(employeeId);
+    return employee ? cloneEmployee(employee) : void 0;
+  }
+  listServices() {
+    return [...this.services.values()].map(cloneService);
+  }
+  getService(serviceId) {
+    const service2 = this.services.get(serviceId);
+    return service2 ? cloneService(service2) : void 0;
+  }
+  updateService(serviceId, patch) {
+    const service2 = this.services.get(serviceId);
+    if (!service2) throw new Error(`Unknown enterprise service: ${serviceId}`);
+    Object.assign(service2, patch, { updatedAt: this.now() });
+    if (patch.version || patch.status) service2.configurationVersion += 1;
+    return cloneService(service2);
+  }
+  recordActivity(input) {
+    const activity = {
+      ...input,
+      activityId: `activity_${this.activities.length + 1}`,
+      at: this.now()
+    };
+    this.activities.push(activity);
+    if (this.activities.length > 250) this.activities.shift();
+    return { ...activity };
+  }
+  listActivities() {
+    return this.activities.map((activity) => ({ ...activity }));
+  }
+  registerDefaultEmployees() {
+    const employees = [
+      {
+        employeeId: "emp_finance_01",
+        name: "Mira Vogt",
+        department: "Finance",
+        role: "Settlement Analyst",
+        responsibilities: ["ledger reconciliation", "refund review"],
+        assignedServices: ["ledger", "settlement"],
+        permissions: ["ledger:read", "settlement:review"],
+        workHours: { start: 8, end: 17 },
+        availability: "available"
+      },
+      {
+        employeeId: "emp_security_01",
+        name: "Jonas Kaya",
+        department: "Cybersecurity",
+        role: "Incident Responder",
+        responsibilities: ["alert triage", "forensic review"],
+        assignedServices: ["monitor", "logs", "backup"],
+        permissions: ["security:read", "incident:triage", "forensics:read"],
+        workHours: { start: 7, end: 19 },
+        availability: "available"
+      },
+      {
+        employeeId: "emp_infra_01",
+        name: "Lena Hartmann",
+        department: "Infrastructure",
+        role: "Network Administrator",
+        responsibilities: ["service health", "maintenance windows"],
+        assignedServices: ["gateway", "auth", "queue"],
+        permissions: ["network:read", "maintenance:manage"],
+        workHours: { start: 9, end: 18 },
+        availability: "busy",
+        currentTask: "Reviewing gateway firewall posture"
+      },
+      {
+        employeeId: "emp_support_01",
+        name: "Emil Santos",
+        department: "Customer Support",
+        role: "Payment Support Specialist",
+        responsibilities: ["merchant tickets", "checkout assistance"],
+        assignedServices: ["gateway", "payments"],
+        permissions: ["ticket:read", "ticket:update"],
+        workHours: { start: 10, end: 19 },
+        availability: "available"
+      }
+    ];
+    for (const employee of employees) this.registerEmployee(employee);
+  }
+};
+function cloneEmployee(employee) {
+  return {
+    ...employee,
+    responsibilities: [...employee.responsibilities],
+    assignedServices: [...employee.assignedServices],
+    permissions: [...employee.permissions],
+    workHours: { ...employee.workHours }
+  };
+}
+function cloneService(service2) {
+  return { ...service2, dependencies: [...service2.dependencies] };
+}
+
+// src/enterprise/tickets.ts
+var SupportTicketService = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "tickets", /* @__PURE__ */ new Map());
+  }
+  create(input) {
+    const at = this.now();
+    const ticket = {
+      ...input,
+      ticketId: `tkt_${Random.id(12)}`,
+      status: "open",
+      createdAt: at,
+      updatedAt: at,
+      history: [{ at, actor: input.reporter, action: "created" }]
+    };
+    this.tickets.set(ticket.ticketId, ticket);
+    return cloneTicket(ticket);
+  }
+  createFromSecurityAlert(alertId, serviceId, correlationId) {
+    return this.create({
+      title: `Security alert ${alertId} requires review`,
+      category: "security",
+      priority: "P2",
+      reporter: "security-automation",
+      serviceId,
+      correlationId
+    });
+  }
+  assign(ticketId, employeeId, actor) {
+    const ticket = this.require(ticketId);
+    ticket.assignee = employeeId;
+    return this.append(ticket, actor, `assigned:${employeeId}`);
+  }
+  transition(ticketId, status, actor) {
+    const ticket = this.require(ticketId);
+    ticket.status = status;
+    return this.append(ticket, actor, `status:${status}`);
+  }
+  list() {
+    return [...this.tickets.values()].map(cloneTicket);
+  }
+  get(ticketId) {
+    const ticket = this.tickets.get(ticketId);
+    return ticket ? cloneTicket(ticket) : void 0;
+  }
+  require(ticketId) {
+    const ticket = this.tickets.get(ticketId);
+    if (!ticket) throw new Error(`Unknown support ticket: ${ticketId}`);
+    return ticket;
+  }
+  append(ticket, actor, action) {
+    ticket.updatedAt = this.now();
+    ticket.history.push({ at: ticket.updatedAt, actor, action });
+    return cloneTicket(ticket);
+  }
+};
+function cloneTicket(ticket) {
+  return {
+    ...ticket,
+    history: ticket.history.map((entry) => ({ ...entry }))
+  };
+}
+
+// src/gameplay/operations.ts
+var OperationService = class {
+  constructor(now = () => Date.now()) {
+    this.now = now;
+    __publicField(this, "operations", /* @__PURE__ */ new Map());
+  }
+  create(input) {
+    if (input.expiresAt <= this.now())
+      throw new Error("Operation expiry must be in the future");
+    if (!Number.isSafeInteger(input.resourceBudget) || input.resourceBudget <= 0) {
+      throw new Error("Operation budget must be positive");
+    }
+    const operation = {
+      operationId: `op_${Random.id(14)}`,
+      playerIdentityId: input.playerIdentityId,
+      resourceIds: [...input.resourceIds],
+      prerequisites: [...input.prerequisites ?? []],
+      evidenceIds: [],
+      state: "planned",
+      lastActivityAt: this.now(),
+      expiresAt: input.expiresAt,
+      resourceBudget: input.resourceBudget,
+      resourceConsumed: 0,
+      effects: []
+    };
+    this.operations.set(operation.operationId, operation);
+    return cloneOperation(operation);
+  }
+  start(operationId) {
+    const operation = this.require(operationId);
+    if (operation.state !== "planned" && operation.state !== "paused") {
+      throw new Error(`Operation cannot start from ${operation.state}`);
+    }
+    operation.state = "active";
+    operation.startedAt ?? (operation.startedAt = this.now());
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  addEvidence(operationId, evidenceId) {
+    const operation = this.require(operationId);
+    if (!operation.evidenceIds.includes(evidenceId))
+      operation.evidenceIds.push(evidenceId);
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  consume(operationId, amount, effect) {
+    const operation = this.require(operationId);
+    if (operation.state !== "active")
+      throw new Error("Only active operations can consume resources");
+    if (!Number.isSafeInteger(amount) || amount <= 0 || operation.resourceConsumed + amount > operation.resourceBudget) {
+      throw new Error("Operation resource budget exceeded");
+    }
+    operation.resourceConsumed += amount;
+    operation.effects.push(effect);
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  pause(operationId, reason) {
+    const operation = this.require(operationId);
+    if (operation.state !== "active")
+      throw new Error("Only active operations can be paused");
+    operation.state = "paused";
+    operation.effects.push(`paused:${reason}`);
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  contain(operationId, reason) {
+    const operation = this.require(operationId);
+    operation.state = "contained";
+    operation.effects.push(`contained:${reason}`);
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  complete(operationId) {
+    const operation = this.require(operationId);
+    if (operation.state !== "active" && operation.state !== "contained") {
+      throw new Error("Only active or contained operations can complete");
+    }
+    operation.state = "completed";
+    operation.lastActivityAt = this.now();
+    return cloneOperation(operation);
+  }
+  refresh() {
+    const at = this.now();
+    for (const operation of this.operations.values()) {
+      if (operation.expiresAt <= at && ["planned", "active", "paused"].includes(operation.state)) {
+        operation.state = "expired";
+      }
+    }
+    return this.list();
+  }
+  list() {
+    return [...this.operations.values()].map(cloneOperation);
+  }
+  require(operationId) {
+    const operation = this.operations.get(operationId);
+    if (!operation)
+      throw new Error(`Unknown virtual operation: ${operationId}`);
+    return operation;
+  }
+};
+function cloneOperation(operation) {
+  return {
+    ...operation,
+    resourceIds: [...operation.resourceIds],
+    prerequisites: [...operation.prerequisites],
+    evidenceIds: [...operation.evidenceIds],
+    effects: [...operation.effects]
+  };
+}
+
+// src/gameplay/payment-sandbox.ts
+var PaymentSandboxService = class {
+  constructor(now = () => Date.now(), soc) {
+    this.now = now;
+    this.soc = soc;
+    __publicField(this, "payments", /* @__PURE__ */ new Map());
+  }
+  create(input) {
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
+      throw new Error("Sandbox amount is invalid");
+    const payment = {
+      sandboxPaymentId: `sandbox_${Random.id(12)}`,
+      playerIdentityId: input.playerIdentityId,
+      expectedRecipient: input.recipient,
+      observedRecipient: input.recipient,
+      expectedAmount: input.amount,
+      observedAmount: input.amount,
+      state: "created",
+      anomalies: [],
+      createdAt: this.now(),
+      updatedAt: this.now()
+    };
+    this.payments.set(payment.sandboxPaymentId, payment);
+    return clonePayment(payment);
+  }
+  injectAnomaly(paymentId, anomaly, value) {
+    const payment = this.require(paymentId);
+    if (!payment.anomalies.includes(anomaly)) payment.anomalies.push(anomaly);
+    if (anomaly === "recipient_mismatch" && typeof value === "string")
+      payment.observedRecipient = value;
+    if (anomaly === "amount_mismatch" && typeof value === "number")
+      payment.observedAmount = value;
+    payment.state = "quarantined";
+    payment.updatedAt = this.now();
+    this.soc?.ingest({
+      category: "payment_integrity",
+      severity: "high",
+      service: "payments",
+      zone: "APPLICATION",
+      summary: `Sandbox payment anomaly: ${anomaly}`,
+      correlationId: payment.sandboxPaymentId,
+      evidence: [anomaly],
+      data: { sandboxPaymentId: payment.sandboxPaymentId }
+    });
+    return clonePayment(payment);
+  }
+  restore(paymentId) {
+    const payment = this.require(paymentId);
+    if (payment.state !== "quarantined")
+      throw new Error("Only quarantined sandbox payments can be restored");
+    payment.state = "restored";
+    payment.updatedAt = this.now();
+    return clonePayment(payment);
+  }
+  complete(paymentId) {
+    const payment = this.require(paymentId);
+    if (payment.state !== "created" && payment.state !== "restored") {
+      throw new Error("Sandbox payment is not ready to complete");
+    }
+    payment.state = "completed";
+    payment.updatedAt = this.now();
+    return clonePayment(payment);
+  }
+  list() {
+    return [...this.payments.values()].map(clonePayment);
+  }
+  require(paymentId) {
+    const payment = this.payments.get(paymentId);
+    if (!payment) throw new Error(`Unknown sandbox payment: ${paymentId}`);
+    return payment;
+  }
+};
+function clonePayment(payment) {
+  return { ...payment, anomalies: [...payment.anomalies] };
+}
+
+// src/enterprise/runtime.ts
+var EnterpriseRuntime = class {
+  constructor(options) {
+    this.options = options;
+    __publicField(this, "registry");
+    __publicField(this, "tickets");
+    __publicField(this, "maintenance");
+    __publicField(this, "operations");
+    __publicField(this, "paymentSandbox");
+    __publicField(this, "now");
+    __publicField(this, "adminKey");
+    __publicField(this, "seenAlertIds", /* @__PURE__ */ new Set());
+    this.now = options.now ?? (() => Date.now());
+    this.adminKey = options.adminKey ?? "hackpay-local-admin";
+    this.registry = new EnterpriseRegistry(this.now);
+    this.tickets = new SupportTicketService(this.now);
+    this.maintenance = new MaintenanceService(this.now);
+    this.operations = new OperationService(this.now);
+    this.paymentSandbox = new PaymentSandboxService(
+      this.now,
+      options.security.soc
+    );
+    for (const definition of options.serviceDefinitions) {
+      this.registry.registerService(definition);
+    }
+  }
+  getMerchantPortal(merchantId) {
+    const merchants = this.options.payments.getMerchants();
+    const merchant = merchantId ? merchants.find((candidate) => candidate.merchantId === merchantId) : merchants[0];
+    if (!merchant)
+      return { merchant: null, payments: [], checkoutSessions: [] };
+    return {
+      merchant: {
+        merchantId: merchant.merchantId,
+        name: merchant.name,
+        apiKey: mask(merchant.apiKey),
+        webhookUrl: merchant.webhookUrl,
+        createdAt: merchant.createdAt
+      },
+      payments: this.options.payments.getPayments().filter((payment) => payment.merchantId === merchant.merchantId),
+      checkoutSessions: this.options.payments.getCheckoutSessions().filter((session) => session.merchantId === merchant.merchantId),
+      webhooks: {
+        configured: Boolean(merchant.webhookUrl),
+        url: merchant.webhookUrl,
+        secret: merchant.webhookSecret ? mask(merchant.webhookSecret) : void 0
+      },
+      billing: summarizeBilling(
+        this.options.payments.getPayments().filter((payment) => payment.merchantId === merchant.merchantId)
+      ),
+      apiUsage: {
+        paymentCount: this.options.payments.getPayments().filter((payment) => payment.merchantId === merchant.merchantId).length,
+        checkoutSessionCount: this.options.payments.getCheckoutSessions().filter((session) => session.merchantId === merchant.merchantId).length
+      },
+      serviceStatus: this.getPublicStatus()
+    };
+  }
+  rotateMerchantKey(merchantId) {
+    const merchant = this.options.payments.rotateMerchantApiKey(merchantId);
+    return { merchantId: merchant.merchantId, apiKey: mask(merchant.apiKey) };
+  }
+  getDeveloperPortal() {
+    return {
+      version: "0.0.1",
+      baseUrl: "https://hackpay.test",
+      endpoints: [
+        "POST /v1/checkout/sessions",
+        "POST /v1/checkout/sessions/{id}/confirm",
+        "POST /v1/checkout/sessions/{id}/capture",
+        "POST /v1/payments",
+        "POST /v1/payments/{id}/confirm",
+        "POST /v1/payments/{id}/capture",
+        "POST /v1/payments/{id}/refund"
+      ],
+      authentication: ["x-api-key", "x-checkout-token", "Idempotency-Key"],
+      examples: {
+        createPayment: {
+          command: `curl -X POST https://hackpay.test/v1/payments -H "x-api-key: hp_test_..." -H "Idempotency-Key: order-1001" -d '{"order_id":"order-1001","amount":250,"description":"Example"}'`,
+          response: { success: true, payment: { status: "pending" } }
+        },
+        typescript: 'await fetch("https://hackpay.test/v1/payments", { method: "POST", headers: { "x-api-key": key, "Idempotency-Key": orderId }, body: JSON.stringify({ order_id: orderId, amount: 250, description: "Example" }) });'
+      },
+      webhook: {
+        event: "payment.paid",
+        delivery: "merchant webhook URL",
+        verification: "HMAC-SHA256 in the offline test backend"
+      },
+      compatibility: "See docs/sdk-compatibility.md",
+      testEnvironment: "OfflineBackend with deterministic local accounts",
+      errorCodes: [
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "idempotency_conflict",
+        "service_unavailable"
+      ],
+      sdk: "@hotbunny/hackhub-content-sdk@0.27.0",
+      mode: "offline-test / creator-online-contract"
+    };
+  }
+  getEmployeeIntranet() {
+    return {
+      employees: this.registry.listEmployees(),
+      departments: [
+        ...new Set(
+          this.registry.listEmployees().map((employee) => employee.department)
+        )
+      ],
+      activities: this.registry.listActivities(),
+      maintenance: this.maintenance.refresh(),
+      documents: [
+        "Payment operations handbook",
+        "Incident response runbook",
+        "Merchant onboarding checklist"
+      ],
+      notices: [
+        "All production-like changes require an audit event.",
+        "Sandbox anomalies never modify the financial ledger."
+      ]
+    };
+  }
+  getIdentityPortal() {
+    return {
+      identities: this.options.security.identities.list(),
+      sessions: this.options.security.identities.listSessions().map((session) => ({
+        sessionId: session.sessionId,
+        identityId: session.identityId,
+        issuedAt: session.issuedAt,
+        expiresAt: session.expiresAt,
+        revoked: Boolean(session.revokedAt),
+        keyVersion: session.keyVersion
+      })),
+      policies: this.options.security.policies.list()
+    };
+  }
+  getSupportPortal() {
+    return {
+      tickets: this.tickets.list(),
+      employees: this.registry.listEmployees()
+    };
+  }
+  createTicket(input) {
+    return this.tickets.create(input);
+  }
+  getPublicStatus() {
+    this.syncFromMesh();
+    return {
+      generatedAt: this.now(),
+      status: "operational",
+      services: this.registry.listServices().map((service2) => ({
+        serviceId: service2.serviceId,
+        status: service2.status,
+        version: service2.version,
+        securityState: service2.securityState
+      })),
+      maintenance: this.maintenance.refresh().filter((window) => window.status !== "cancelled"),
+      knownIssues: this.tickets.list().filter(
+        (ticket) => ticket.priority === "P1" && ticket.status !== "closed"
+      ).map((ticket) => ticket.title)
+    };
+  }
+  getAdminPortal(adminKey) {
+    if (adminKey !== this.adminKey) {
+      return { error: "admin authorization required" };
+    }
+    this.syncFromMesh();
+    return {
+      services: this.registry.listServices(),
+      employees: this.registry.listEmployees(),
+      maintenance: this.maintenance.list(),
+      security: this.options.security.getStatus(),
+      mesh: this.options.mesh.getTopology()
+    };
+  }
+  getCheckoutPortal() {
+    const merchant = this.options.payments.getMerchants()[0];
+    return merchant ? {
+      merchant: { merchantId: merchant.merchantId, name: merchant.name },
+      sessions: this.options.payments.getCheckoutSessions().map((session) => ({
+        sessionId: session.sessionId,
+        orderId: session.orderId,
+        amount: session.amount,
+        status: session.status,
+        expiresAt: session.expiresAt
+      }))
+    } : { merchant: null, sessions: [] };
+  }
+  getSentinelData() {
+    return {
+      status: this.options.security.soc.getStatus(),
+      events: this.options.security.soc.listEvents(),
+      alerts: this.options.security.soc.listAlerts(),
+      incidents: this.options.security.incidents.list()
+    };
+  }
+  getNetworkManagerData() {
+    this.syncFromMesh();
+    return {
+      services: this.registry.listServices(),
+      topology: this.options.mesh.getTopology(),
+      exchanges: this.options.mesh.getExchanges(),
+      policies: this.options.security.policies.list(),
+      firewall: this.options.security.firewall.getStatus()
+    };
+  }
+  getFinancialOperationsData() {
+    return {
+      payments: this.options.payments.getPayments(),
+      checkoutSessions: this.options.payments.getCheckoutSessions(),
+      ledger: this.options.backend.getLedgerTransactions(),
+      accounts: ["player-demo", "merchant-demo"].map((accountId) => this.options.backend.getAccount(accountId)).filter(Boolean)
+    };
+  }
+  getForensicsData() {
+    return {
+      cases: this.options.security.forensics.listCases(),
+      events: this.options.security.soc.listEvents(),
+      incidents: this.options.security.incidents.list()
+    };
+  }
+  getOperationsData() {
+    return {
+      operations: this.operations.refresh(),
+      sandboxPayments: this.paymentSandbox.list()
+    };
+  }
+  runDailyOperations() {
+    this.syncFromMesh();
+    this.maintenance.refresh();
+    this.operations.refresh();
+    return {
+      tickets: this.syncSecurityTickets(),
+      serviceCount: this.registry.listServices().length,
+      operations: this.operations.list().length
+    };
+  }
+  syncFromMesh() {
+    for (const service2 of this.options.mesh.getTopology()) {
+      const current = this.registry.getService(service2.serviceId);
+      if (!current) continue;
+      this.registry.updateService(service2.serviceId, {
+        status: service2.status,
+        queueDepth: service2.queued,
+        activeRequests: service2.active,
+        securityState: this.options.security.firewall.isQuarantined(
+          service2.serviceId
+        ) ? "quarantined" : this.options.security.soc.listEvents({
+          service: service2.serviceId,
+          severity: "high"
+        }).length ? "elevated_monitoring" : "normal"
+      });
+    }
+  }
+  syncSecurityTickets() {
+    let created = 0;
+    for (const alert of this.options.security.soc.listAlerts()) {
+      if (alert.status === "closed" || this.seenAlertIds.has(alert.alertId))
+        continue;
+      const event = this.options.security.soc.listEvents().find((candidate) => candidate.eventId === alert.eventIds[0]);
+      this.tickets.createFromSecurityAlert(
+        alert.alertId,
+        event?.service ?? "unknown",
+        alert.correlationId
+      );
+      this.seenAlertIds.add(alert.alertId);
+      created += 1;
+    }
+    return created;
+  }
+};
+var activeRuntime;
+function setEnterpriseRuntime(runtime) {
+  activeRuntime = runtime;
+}
+function getEnterpriseRuntime() {
+  if (!activeRuntime)
+    throw new Error("HackPay enterprise runtime is not loaded");
+  return activeRuntime;
+}
+function clearEnterpriseRuntime() {
+  activeRuntime = void 0;
+}
+function mask(value) {
+  return value.length < 8 ? "\u2022\u2022\u2022\u2022" : `${value.slice(0, 7)}\u2026${value.slice(-4)}`;
+}
+function summarizeBilling(payments) {
+  const captured = payments.filter(
+    (payment) => payment.status === "paid" || payment.status === "refunded"
+  ).reduce((total, payment) => total + payment.amount, 0);
+  const refunded = payments.filter((payment) => payment.status === "refunded").reduce((total, payment) => total + payment.amount, 0);
+  return { captured, refunded, net: captured - refunded };
+}
+
+// src/applications/websites.ts
+var import_hackhub_content_sdk2 = require("@hotbunny/hackhub-content-sdk");
+
+// src/applications/pages/portal.html
+var portal_default = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root { color-scheme: dark; font-family: Inter, Arial, sans-serif; background: #10131d; color: #eef2ff; }
+    body { margin: 0; padding: 28px; background: linear-gradient(135deg, #12182a, #17132a); min-height: 100vh; }
+    header { border-bottom: 1px solid #3e4b70; margin-bottom: 18px; padding-bottom: 14px; }
+    h1 { margin: 0 0 6px; font-size: 24px; } p { color: #aeb9d8; }
+    button { background: #5268d8; color: white; border: 0; border-radius: 6px; padding: 9px 13px; margin-right: 8px; cursor: pointer; }
+    button.secondary { background: #27314c; } button:hover { filter: brightness(1.15); }
+    pre { white-space: pre-wrap; background: #0a0d16; border: 1px solid #303b5e; border-radius: 8px; padding: 14px; overflow: auto; }
+    .badge { display: inline-block; color: #9ff0c0; background: #163d30; border-radius: 999px; padding: 3px 9px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header><span class="badge">HACKPAY CORPORATE</span><h1>Enterprise Portal</h1><p>Shared offline runtime \u2022 creator-online contract</p></header>
+  <label>Admin key (admin portal only): <input id="access" type="password" placeholder="optional" /></label>
+  <button onclick="refreshPortal()">Refresh data</button>
+  <button class="secondary" onclick="rotateKey()">Rotate merchant key</button>
+  <button class="secondary" onclick="submitTicket()">Create support ticket</button>
+  <button class="secondary" onclick="clearPortal()">Clear view</button>
+  <pre id="output">Loading\u2026</pre>
+  <script>
+    function show(value) { document.getElementById('output').textContent = JSON.stringify(value, null, 2); }
+    function refreshPortal() {
+      try { show(typeof getPortalData === 'function' ? getPortalData(document.getElementById('access').value) : { error: 'Portal export unavailable' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function rotateKey() {
+      try { show(typeof rotateMerchantKey === 'function' ? rotateMerchantKey() : { error: 'Key rotation is only available in the merchant portal' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function submitTicket() {
+      try { show(typeof window.createTicket === 'function' ? window.createTicket() : { error: 'Ticket creation is only available in the support portal' }); }
+      catch (error) { show({ error: String(error) }); }
+    }
+    function clearPortal() { document.getElementById('output').textContent = ''; }
+    refreshPortal();
+  </script>
+</body>
+</html>
+`;
+
+// src/applications/pages/developer.html
+var developer_default = `<!doctype html>
+<html><head><meta charset="utf-8"><style>body{margin:0;padding:28px;background:#111827;color:#eef2ff;font-family:Arial}h1{color:#8ea2ff}pre{white-space:pre-wrap;background:#070a12;padding:16px;border-radius:8px}button{padding:10px;background:#5368db;color:#fff;border:0;border-radius:5px}</style></head>
+<body><h1>HackPay Developer Portal</h1><p>Build against the same checkout, payment and webhook contracts used by the demo merchant.</p><button onclick="loadDocs()">Load API documentation</button><pre id="docs">Press the button to inspect the local contract.</pre><script>function loadDocs(){document.getElementById('docs').textContent=JSON.stringify(typeof getDeveloperDocs==='function'?getDeveloperDocs():{error:'Developer export unavailable'},null,2)}loadDocs();</script></body></html>
+`;
+
+// src/applications/websites.ts
+var MerchantPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Merchant Portal");
+    __publicField(this, "Host", "merchant.hackpay.test");
+    __publicField(this, "Icon", "\u{1F4B3}");
+    __publicField(this, "Pages", [{ path: "/", title: "Merchant Portal", html: portal_default }]);
+    __publicField(this, "Exports", {
+      getPortalData: () => getEnterpriseRuntime().getMerchantPortal(),
+      rotateMerchantKey: () => {
+        const merchant = getEnterpriseRuntime().getMerchantPortal().merchant;
+        return merchant ? getEnterpriseRuntime().rotateMerchantKey(merchant.merchantId) : { error: "No merchant" };
+      }
+    });
+  }
+};
+MerchantPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], MerchantPortal);
+var DeveloperPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Developer Portal");
+    __publicField(this, "Host", "developer.hackpay.test");
+    __publicField(this, "Icon", "\u{1F9E9}");
+    __publicField(this, "Pages", [{ path: "/", title: "Developer Portal", html: developer_default }]);
+    __publicField(this, "Exports", {
+      getDeveloperDocs: () => getEnterpriseRuntime().getDeveloperPortal()
+    });
+  }
+};
+DeveloperPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], DeveloperPortal);
+var EmployeeIntranet = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Employee Intranet");
+    __publicField(this, "Host", "intranet.hackpay.test");
+    __publicField(this, "Icon", "\u{1F3E2}");
+    __publicField(this, "Pages", [{ path: "/", title: "Employee Intranet", html: portal_default }]);
+    __publicField(this, "Exports", {
+      getPortalData: () => getEnterpriseRuntime().getEmployeeIntranet()
+    });
+  }
+};
+EmployeeIntranet = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], EmployeeIntranet);
+var IdentityPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Identity Management");
+    __publicField(this, "Host", "identity.hackpay.test");
+    __publicField(this, "Icon", "\u{1F510}");
+    __publicField(this, "Pages", [{ path: "/", title: "Identity Management", html: portal_default }]);
+    __publicField(this, "Exports", { getPortalData: () => getEnterpriseRuntime().getIdentityPortal() });
+  }
+};
+IdentityPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], IdentityPortal);
+var SupportPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Support");
+    __publicField(this, "Host", "support.hackpay.test");
+    __publicField(this, "Icon", "\u{1F3AB}");
+    __publicField(this, "Pages", [{ path: "/", title: "Support Desk", html: portal_default }]);
+    __publicField(this, "Exports", {
+      getPortalData: () => getEnterpriseRuntime().getSupportPortal(),
+      createTicket: () => getEnterpriseRuntime().createTicket({
+        title: "Player-submitted technical issue",
+        category: "technical",
+        priority: "P3",
+        reporter: "player-demo",
+        serviceId: "gateway"
+      })
+    });
+  }
+};
+SupportPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], SupportPortal);
+var PublicStatusPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Status");
+    __publicField(this, "Host", "status.hackpay.test");
+    __publicField(this, "Icon", "\u{1F4C8}");
+    __publicField(this, "Popular", true);
+    __publicField(this, "Pages", [{ path: "/", title: "Public Status", html: portal_default }]);
+    __publicField(this, "Exports", { getPortalData: () => getEnterpriseRuntime().getPublicStatus() });
+  }
+};
+PublicStatusPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], PublicStatusPortal);
+var AdminPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Administration");
+    __publicField(this, "Host", "admin.hackpay.test");
+    __publicField(this, "Icon", "\u2699\uFE0F");
+    __publicField(this, "Pages", [{ path: "/", title: "Administration", html: portal_default }]);
+    __publicField(this, "Exports", {
+      getPortalData: (adminKey) => getEnterpriseRuntime().getAdminPortal(adminKey)
+    });
+  }
+};
+AdminPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], AdminPortal);
+var CheckoutPortal = class extends import_hackhub_content_sdk2.Website {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "SiteName", "HackPay Checkout");
+    __publicField(this, "Host", "checkout.hackpay.test");
+    __publicField(this, "Icon", "\u{1F9FE}");
+    __publicField(this, "Pages", [{ path: "/", title: "Customer Checkout", html: portal_default }]);
+    __publicField(this, "Exports", { getPortalData: () => getEnterpriseRuntime().getCheckoutPortal() });
+  }
+};
+CheckoutPortal = __decorateClass([
+  import_hackhub_content_sdk2.RegisterWebsite
+], CheckoutPortal);
+
+// src/applications/desktop-apps.ts
+var import_hackhub_content_sdk3 = require("@hotbunny/hackhub-content-sdk");
+
+// src/applications/pages/app.html
+var app_default = `<!doctype html>
+<html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#12182a;color:#eef2ff;font-family:Arial}h2{color:#a7b5ff;margin:0 0 8px}button{padding:9px;background:#5268d8;color:#fff;border:0;border-radius:6px;margin:3px}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:70vh;overflow:auto}</style></head>
+<body><h2>HackPay Operations</h2><p>Shared enterprise control plane</p><button onclick="refresh()">Refresh</button><button onclick="action()">Run safe action</button><pre id="view">Loading\u2026</pre><script>function show(v){document.getElementById('view').textContent=JSON.stringify(v,null,2)}function refresh(){try{show(typeof getAppData==='function'?getAppData():{error:'App export unavailable'})}catch(e){show({error:String(e)})}}function action(){try{show(typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'})}catch(e){show({error:String(e)})}}refresh();</script></body></html>
+`;
+
+// src/applications/desktop-apps.ts
+var HackPayDesktopApp = class extends import_hackhub_content_sdk3.App {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "Icon", "\u{1F4B3}");
+    __publicField(this, "HTML", app_default);
+    __publicField(this, "DefaultSize", { width: 640, height: 460 });
+    __publicField(this, "MinSize", { width: 420, height: 300 });
+    __publicField(this, "Unlocked", true);
+  }
+};
+var HackPaySentinel = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Sentinel");
+    __publicField(this, "Title", "HackPay Sentinel \u2014 SIEM & SOC");
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getSentinelData(),
+      runAppAction: () => getEnterpriseRuntime().runDailyOperations()
+    });
+  }
+};
+HackPaySentinel = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPaySentinel);
+var HackPayNetworkManager = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Network Manager");
+    __publicField(this, "Title", "HackPay Network Manager");
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getNetworkManagerData()
+    });
+  }
+};
+HackPayNetworkManager = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPayNetworkManager);
+var HackPayFinancialOperations = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Financial Operations");
+    __publicField(this, "Title", "HackPay Financial Operations");
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getFinancialOperationsData()
+    });
+  }
+};
+HackPayFinancialOperations = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPayFinancialOperations);
+var HackPayForensics = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Forensics");
+    __publicField(this, "Title", "HackPay Forensics");
+    __publicField(this, "Exports", { getAppData: () => getEnterpriseRuntime().getForensicsData() });
+  }
+};
+HackPayForensics = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPayForensics);
+var HackPayAdministration = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Administration");
+    __publicField(this, "Title", "HackPay Administration");
+    __publicField(this, "Exports", {
+      getAppData: () => getEnterpriseRuntime().getAdminPortal(),
+      runAppAction: () => getEnterpriseRuntime().runDailyOperations()
+    });
+  }
+};
+HackPayAdministration = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPayAdministration);
+var HackPayServiceDesk = class extends HackPayDesktopApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Service Desk");
+    __publicField(this, "Title", "HackPay Service Desk");
+    __publicField(this, "Exports", { getAppData: () => getEnterpriseRuntime().getSupportPortal() });
+  }
+};
+HackPayServiceDesk = __decorateClass([
+  import_hackhub_content_sdk3.RegisterApp
+], HackPayServiceDesk);
+
+// src/applications/phone-apps.ts
+var import_hackhub_content_sdk4 = require("@hotbunny/hackhub-content-sdk");
+
+// src/applications/pages/mobile.html
+var mobile_default = `<!doctype html>
+<html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#10131d;color:#eef2ff;font-family:Arial}h2{margin-top:0;color:#9eb0ff}button{padding:9px;background:#5268d8;color:white;border:0;border-radius:6px;margin:4px}pre{white-space:pre-wrap;background:#080b13;padding:12px;border-radius:8px}</style></head>
+<body><h2>HackPay Mobile</h2><button onclick="refresh()">Refresh</button><button onclick="notifyUser()">Notify</button><pre id="view">Loading\u2026</pre><script>function refresh(){document.getElementById('view').textContent=JSON.stringify(typeof getMobileData==='function'?getMobileData():{error:'Mobile export unavailable'},null,2)}function notifyUser(){if(window.HackhubSDK&&HackhubSDK.Phone)HackhubSDK.Phone.alert({title:'HackPay',message:'Security state refreshed.'});}refresh();</script></body></html>
+`;
+
+// src/applications/phone-apps.ts
+var HackPayPhoneApp = class extends import_hackhub_content_sdk4.PhoneApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "Icon", "\u{1F4B3}");
+    __publicField(this, "HTML", mobile_default);
+    __publicField(this, "FullScreen", false);
+    __publicField(this, "StatusBar", "dark");
+  }
+};
+var HackPayWallet = class extends HackPayPhoneApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Wallet");
+    __publicField(this, "Title", "HackPay Wallet");
+    __publicField(this, "Exports", { getMobileData: () => getEnterpriseRuntime().getCheckoutPortal() });
+  }
+};
+HackPayWallet = __decorateClass([
+  import_hackhub_content_sdk4.RegisterPhoneApp
+], HackPayWallet);
+var HackPayAuthenticator = class extends HackPayPhoneApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Authenticator");
+    __publicField(this, "Title", "HackPay Authenticator");
+    __publicField(this, "Exports", { getMobileData: () => getEnterpriseRuntime().getIdentityPortal() });
+  }
+};
+HackPayAuthenticator = __decorateClass([
+  import_hackhub_content_sdk4.RegisterPhoneApp
+], HackPayAuthenticator);
+var HackPaySecurityMobile = class extends HackPayPhoneApp {
+  constructor() {
+    super(...arguments);
+    __publicField(this, "AppName", "HackPay Security Mobile");
+    __publicField(this, "Title", "HackPay Security Mobile");
+    __publicField(this, "Exports", { getMobileData: () => getEnterpriseRuntime().getSentinelData() });
+  }
+};
+HackPaySecurityMobile = __decorateClass([
+  import_hackhub_content_sdk4.RegisterPhoneApp
+], HackPaySecurityMobile);
+
 // src/index.ts
 var SERVICE_DEFINITIONS = [
   service(
@@ -2765,7 +3824,7 @@ function service(serviceId, hostname, ip, zone, isPublic, dependencies, allowedC
     allowedCallers
   };
 }
-var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
+var HackPayMod = class extends import_hackhub_content_sdk5.Bootstrap {
   constructor() {
     super(...arguments);
     __publicField(this, "paymentServerIp", "10.77.0.10");
@@ -2792,7 +3851,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
     const extensions = new ExtensionHost();
     extensions.register(createTransactionLabExtension());
     const service2 = new PaymentService(backend, () => Date.now(), extensions);
-    const identities = new IdentityService(() => import_hackhub_content_sdk2.Time.now());
+    const identities = new IdentityService(() => import_hackhub_content_sdk5.Time.now());
     identities.register({
       identityId: "player-demo",
       kind: "player",
@@ -2823,13 +3882,13 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         zone: definition.zone
       });
     }
-    const policies = new SecurityPolicyEngine(() => import_hackhub_content_sdk2.Time.now());
+    const policies = new SecurityPolicyEngine(() => import_hackhub_content_sdk5.Time.now());
     const nativeFirewall = createHackHubNativeFirewallAdapter();
     const firewall = new LogicalFirewall(policies, nativeFirewall);
     firewall.installDefaultPolicies();
     let incidents;
     const soc = new SecurityOperationsCenter(
-      () => import_hackhub_content_sdk2.Time.now(),
+      () => import_hackhub_content_sdk5.Time.now(),
       (alert) => {
         const event = soc.listEvents().find((candidate) => candidate.eventId === alert.eventIds[0]);
         if (event) {
@@ -2844,14 +3903,14 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         }
       }
     );
-    incidents = new IncidentResponseService(() => import_hackhub_content_sdk2.Time.now(), {
+    incidents = new IncidentResponseService(() => import_hackhub_content_sdk5.Time.now(), {
       quarantine: (serviceId) => firewall.quarantine(serviceId),
       release: (serviceId) => firewall.release(serviceId),
       revokeSessions: (identityId) => identities.revokeIdentity(identityId),
       rotateKeys: (identityId) => identities.rotateKey(identityId)
     });
-    const forensics = new ForensicsService(() => import_hackhub_content_sdk2.Time.now());
-    const lifecycle = new SecurityLifecycle(() => import_hackhub_content_sdk2.Time.now(), soc);
+    const forensics = new ForensicsService(() => import_hackhub_content_sdk5.Time.now());
+    const lifecycle = new SecurityLifecycle(() => import_hackhub_content_sdk5.Time.now(), soc);
     this.security = new SecurityControlPlane(
       identities,
       policies,
@@ -2871,7 +3930,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
     );
     const mesh = new ServiceMesh(
       {
-        fetch: (url, init) => import_hackhub_content_sdk2.Http.fetch(url, init)
+        fetch: (url, init) => import_hackhub_content_sdk5.Http.fetch(url, init)
       },
       () => Date.now(),
       serviceTokens,
@@ -2890,6 +3949,16 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
       permissions: ["payment:create", "payment:read"],
       zone: "PUBLIC_EDGE"
     });
+    const enterprise = new EnterpriseRuntime({
+      backend,
+      payments: service2,
+      mesh,
+      security: this.security,
+      serviceDefinitions: SERVICE_DEFINITIONS,
+      adminKey: "hackpay-local-admin",
+      now: () => import_hackhub_content_sdk5.Time.now()
+    });
+    setEnterpriseRuntime(enterprise);
     const api = new HackPayApi(
       service2,
       "hackpay-local-admin",
@@ -2898,10 +3967,10 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
       mesh,
       this.security
     );
-    import_hackhub_content_sdk2.Http.registerHost("hackpay.test", this.createGateway(api));
-    import_hackhub_content_sdk2.Http.registerHost("gateway.hackpay.test", this.createGateway(api));
+    import_hackhub_content_sdk5.Http.registerHost("hackpay.test", this.createGateway(api));
+    import_hackhub_content_sdk5.Http.registerHost("gateway.hackpay.test", this.createGateway(api));
     for (const definition of SERVICE_DEFINITIONS.slice(1)) {
-      import_hackhub_content_sdk2.Http.registerHost(
+      import_hackhub_content_sdk5.Http.registerHost(
         definition.hostname,
         this.createInternalService(
           definition,
@@ -2910,7 +3979,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
       );
       this.ensureNetworkHost(definition.ip, definition.hostname);
     }
-    import_hackhub_content_sdk2.Http.registerHost(
+    import_hackhub_content_sdk5.Http.registerHost(
       "shop-demo.test",
       this.createDemoShop(
         demoMerchant.apiKey,
@@ -2952,44 +4021,44 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         );
       })
     ];
-    this.unsubscribeBankTransfer = import_hackhub_content_sdk2.Events.on("Bank.Transfer", (transfer) => {
+    this.unsubscribeBankTransfer = import_hackhub_content_sdk5.Events.on("Bank.Transfer", (transfer) => {
       monitor.observeBankTransfer(transfer);
     });
     this.unsubscribeTelemetry = [
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Http.Request",
         (request) => monitor.observeHttpRequest(request)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Http.Response",
         (transaction) => monitor.observeHttpResponse(transaction)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Http.Intercepted",
         (request) => monitor.observeHttpIntercepted(request)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "NetworkPacketTransfer",
         (packet) => monitor.observeNetworkPacket(packet)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Database.Connected",
         (connection) => monitor.observeDatabaseConnected(connection)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Database.DataUpdate",
         (change) => monitor.observeDatabaseChanged(change)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Wireshark.Started",
         (data) => monitor.observeWiresharkStarted(data)
       ),
-      import_hackhub_content_sdk2.Events.on(
+      import_hackhub_content_sdk5.Events.on(
         "Wireshark.Stopped",
         (data) => monitor.observeWiresharkStopped(data)
       )
     ];
-    import_hackhub_content_sdk2.Scheduler.register(
+    import_hackhub_content_sdk5.Scheduler.register(
       SECURITY_LIFECYCLE_JOB,
       ({ runId }) => {
         const results = lifecycle.runChecks({
@@ -3003,15 +4072,17 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
             ) === 0
           )
         });
+        const enterpriseResults = enterprise.runDailyOperations();
         monitor.record(
           "security.scenario",
           "Scheduled security lifecycle check completed",
           {
             runId,
-            results
+            results,
+            enterpriseResults
           }
         );
-        import_hackhub_content_sdk2.Scheduler.schedule(
+        import_hackhub_content_sdk5.Scheduler.schedule(
           SECURITY_LIFECYCLE_JOB,
           { runId: `run_${Random.id(10)}` },
           { days: 1 },
@@ -3019,32 +4090,33 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         );
       }
     );
-    import_hackhub_content_sdk2.Scheduler.schedule(
+    import_hackhub_content_sdk5.Scheduler.schedule(
       SECURITY_LIFECYCLE_JOB,
       { runId: `run_${Random.id(10)}` },
       { days: 1 },
       "hackpay.security.lifecycle.next"
     );
-    import_hackhub_content_sdk2.UI.toast("HackPay offline backend ready at hackpay.test", "success");
+    import_hackhub_content_sdk5.UI.toast("HackPay offline backend ready at hackpay.test", "success");
   }
   OnModPackageUnloaded() {
     this.unsubscribeBankTransfer?.();
     for (const unsubscribe of this.unsubscribeTelemetry) unsubscribe();
     for (const unsubscribe of this.unsubscribeInternal) unsubscribe();
-    import_hackhub_content_sdk2.Scheduler.unregister(SECURITY_LIFECYCLE_JOB);
+    import_hackhub_content_sdk5.Scheduler.unregister(SECURITY_LIFECYCLE_JOB);
     this.unsubscribeTelemetry = [];
     this.unsubscribeInternal = [];
-    import_hackhub_content_sdk2.Http.unregisterHost("hackpay.test");
-    import_hackhub_content_sdk2.Http.unregisterHost("gateway.hackpay.test");
-    import_hackhub_content_sdk2.Http.unregisterHost("shop-demo.test");
+    import_hackhub_content_sdk5.Http.unregisterHost("hackpay.test");
+    import_hackhub_content_sdk5.Http.unregisterHost("gateway.hackpay.test");
+    import_hackhub_content_sdk5.Http.unregisterHost("shop-demo.test");
     for (const definition of SERVICE_DEFINITIONS.slice(1)) {
-      import_hackhub_content_sdk2.Http.unregisterHost(definition.hostname);
-      import_hackhub_content_sdk2.Network.removeDomain(definition.hostname);
+      import_hackhub_content_sdk5.Http.unregisterHost(definition.hostname);
+      import_hackhub_content_sdk5.Network.removeDomain(definition.hostname);
     }
-    import_hackhub_content_sdk2.Network.removeDomain("hackpay.test");
-    import_hackhub_content_sdk2.Network.removeDomain("gateway.hackpay.test");
-    import_hackhub_content_sdk2.Network.removeDomain("shop-demo.test");
+    import_hackhub_content_sdk5.Network.removeDomain("hackpay.test");
+    import_hackhub_content_sdk5.Network.removeDomain("gateway.hackpay.test");
+    import_hackhub_content_sdk5.Network.removeDomain("shop-demo.test");
     this.security = void 0;
+    clearEnterpriseRuntime();
   }
   ensurePaymentNetwork() {
     this.ensureNetworkHost(this.paymentServerIp, "hackpay.test");
@@ -3068,7 +4140,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
     }
   }
   createGateway(api) {
-    return import_hackhub_content_sdk2.Http.createServer({
+    return import_hackhub_content_sdk5.Http.createServer({
       routes: [
         {
           path: "*",
@@ -3080,7 +4152,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
               headers: request.headers,
               body: request.body
             });
-            return import_hackhub_content_sdk2.Http.json(response.body, response.status);
+            return import_hackhub_content_sdk5.Http.json(response.body, response.status);
           }
         }
       ]
@@ -3088,19 +4160,19 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
   }
   createInternalService(definition, getServiceToken) {
     const isAuthorized = (request) => request.headers["x-hackpay-service-token"] === getServiceToken() && definition.allowedCallers.includes(request.headers["x-hackpay-source"]);
-    return import_hackhub_content_sdk2.Http.createServer({
+    return import_hackhub_content_sdk5.Http.createServer({
       routes: [
         {
           path: "/internal/health",
           method: "GET",
           handler: (request) => {
             if (!isAuthorized(request)) {
-              return import_hackhub_content_sdk2.Http.json(
+              return import_hackhub_content_sdk5.Http.json(
                 { error: "internal service authentication required" },
                 403
               );
             }
-            return import_hackhub_content_sdk2.Http.json({
+            return import_hackhub_content_sdk5.Http.json({
               service: definition.serviceId,
               status: "online",
               version: definition.version,
@@ -3113,12 +4185,12 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
           method: "POST",
           handler: (request) => {
             if (!isAuthorized(request)) {
-              return import_hackhub_content_sdk2.Http.json(
+              return import_hackhub_content_sdk5.Http.json(
                 { error: "internal service authentication required" },
                 403
               );
             }
-            return import_hackhub_content_sdk2.Http.json({
+            return import_hackhub_content_sdk5.Http.json({
               approved: true,
               service: definition.serviceId,
               version: definition.version,
@@ -3130,10 +4202,10 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
     });
   }
   ensureNetworkHost(ip, domain) {
-    if (!import_hackhub_content_sdk2.Network.getSubnet(ip)) {
-      import_hackhub_content_sdk2.Network.createSubnetNetwork({
+    if (!import_hackhub_content_sdk5.Network.getSubnet(ip)) {
+      import_hackhub_content_sdk5.Network.createSubnetNetwork({
         ip,
-        type: import_hackhub_content_sdk2.NetworkDeviceType.Device,
+        type: import_hackhub_content_sdk5.NetworkDeviceType.Device,
         users: [],
         domain: { name: domain },
         ports: [
@@ -3142,16 +4214,16 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         ]
       });
     }
-    import_hackhub_content_sdk2.Network.registerDomain(domain, ip);
+    import_hackhub_content_sdk5.Network.registerDomain(domain, ip);
   }
   createDemoShop(merchantApiKey, webhookSecret, monitor) {
     const orders = /* @__PURE__ */ new Map();
-    return import_hackhub_content_sdk2.Http.createServer({
+    return import_hackhub_content_sdk5.Http.createServer({
       routes: [
         {
           path: "/",
           method: "GET",
-          handler: () => import_hackhub_content_sdk2.Http.html(
+          handler: () => import_hackhub_content_sdk5.Http.html(
             "<h1>Demo Shop</h1><p>HackPay checkout is available at <code>/api/checkout</code>.</p>"
           )
         },
@@ -3197,7 +4269,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
         {
           path: "/api/orders/:id",
           method: "GET",
-          handler: (_request, context) => import_hackhub_content_sdk2.Http.json(orders.get(context.params.id) ?? { status: "unknown" })
+          handler: (_request, context) => import_hackhub_content_sdk5.Http.json(orders.get(context.params.id) ?? { status: "unknown" })
         },
         {
           path: "/api/orders/:id/capture",
@@ -3205,14 +4277,14 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
           handler: async (_request, context) => {
             const order = orders.get(context.params.id);
             if (!order) {
-              return import_hackhub_content_sdk2.Http.json(
+              return import_hackhub_content_sdk5.Http.json(
                 { success: false, error: "Order not found" },
                 404
               );
             }
             const checkout = order?.checkout;
             if (!checkout?.checkout_id) {
-              return import_hackhub_content_sdk2.Http.json(
+              return import_hackhub_content_sdk5.Http.json(
                 { success: false, error: "Order not found" },
                 404
               );
@@ -3249,7 +4321,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
               valid ? "Demo Shop accepted a signed HackPay webhook" : "Demo Shop rejected an invalid HackPay webhook",
               { valid, body }
             );
-            return import_hackhub_content_sdk2.Http.json(
+            return import_hackhub_content_sdk5.Http.json(
               valid ? { received: true } : { received: false, error: "Invalid signature" },
               valid ? 200 : 401
             );
@@ -3265,7 +4337,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
       delivered_at: Date.now()
     });
     const signature = await signWebhook(payload, secret);
-    const response = await import_hackhub_content_sdk2.Http.fetch(url, {
+    const response = await import_hackhub_content_sdk5.Http.fetch(url, {
       method: "POST",
       origin: "server",
       headers: {
@@ -3297,7 +4369,7 @@ var HackPayMod = class extends import_hackhub_content_sdk2.Bootstrap {
   }
 };
 HackPayMod = __decorateClass([
-  import_hackhub_content_sdk2.RegisterModPackage
+  import_hackhub_content_sdk5.RegisterModPackage
 ], HackPayMod);
 function parseJson(value) {
   try {

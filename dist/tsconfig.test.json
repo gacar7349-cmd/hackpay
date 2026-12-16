@@ -7,5 +7,10 @@
     "outDir": "dist-test",
     "noEmit": false
   },
-  "include": ["src/core/**/*.ts", "src/security/**/*.ts"]
+  "include": [
+    "src/core/**/*.ts",
+    "src/security/**/*.ts",
+    "src/enterprise/**/*.ts",
+    "src/gameplay/**/*.ts"
+  ]
 }

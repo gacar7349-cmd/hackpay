@@ -29,6 +29,12 @@ import { SecurityPolicyEngine } from "./security/security-policy";
 import { SecurityOperationsCenter } from "./security/siem";
 import { signWebhook, verifyWebhook } from "./core/webhooks";
 import { createTransactionLabExtension } from "./extensions/transaction-lab";
+import {
+  EnterpriseRuntime,
+  clearEnterpriseRuntime,
+  setEnterpriseRuntime,
+} from "./enterprise/runtime";
+import "./applications/index";
 
 const SERVICE_DEFINITIONS: ServiceDefinition[] = [
   service(
@@ -287,6 +293,16 @@ export default class HackPayMod extends Bootstrap {
       permissions: ["payment:create", "payment:read"],
       zone: "PUBLIC_EDGE",
     });
+    const enterprise = new EnterpriseRuntime({
+      backend,
+      payments: service,
+      mesh,
+      security: this.security,
+      serviceDefinitions: SERVICE_DEFINITIONS,
+      adminKey: "hackpay-local-admin",
+      now: () => Time.now(),
+    });
+    setEnterpriseRuntime(enterprise);
     const api = new HackPayApi(
       service,
       "hackpay-local-admin",
@@ -403,12 +419,14 @@ export default class HackPayMod extends Bootstrap {
                 ) === 0,
             ),
         });
+        const enterpriseResults = enterprise.runDailyOperations();
         monitor.record(
           "security.scenario",
           "Scheduled security lifecycle check completed",
           {
             runId,
             results,
+            enterpriseResults,
           },
         );
         Scheduler.schedule(
@@ -447,6 +465,7 @@ export default class HackPayMod extends Bootstrap {
     Network.removeDomain("gateway.hackpay.test");
     Network.removeDomain("shop-demo.test");
     this.security = undefined;
+    clearEnterpriseRuntime();
   }
 
   private ensurePaymentNetwork(): void {

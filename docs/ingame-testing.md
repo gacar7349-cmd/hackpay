@@ -100,3 +100,35 @@ Continue through `INVESTIGATING`, `CONFIRMED`, `CONTAINED`, `REMEDIATING`,
 Verify that containment blocks the service in the logical mesh and recovery
 releases it. Do not claim that a native IDS, police case or Heat value changed;
 those require creator APIs and are not implemented here.
+
+## 7. Phase 4 applications
+
+Open each of these hosts in the in-game browser after the mod loads:
+
+```text
+merchant.hackpay.test
+developer.hackpay.test
+intranet.hackpay.test
+identity.hackpay.test
+support.hackpay.test
+status.hackpay.test
+admin.hackpay.test
+checkout.hackpay.test
+```
+
+Confirm that the page title and purpose match the application architecture.
+The merchant page must show a masked API key. Create one support ticket and
+verify that it appears in the Service Desk app and support website.
+
+Open the six desktop apps and three phone apps from their native menus. Verify
+that Sentinel and Forensics show the same SIEM data as the admin endpoint, and
+that Financial Operations shows the same payment list as the merchant portal.
+These are required manual game checks; they are not counted as automated tests.
+
+## 8. Phase 4 gameplay safety
+
+Create a virtual sandbox payment and inject an anomaly through a local test
+harness or approved debug path. Verify quarantine and the SIEM event, then
+check that no buyer or merchant balance changed. Create a virtual operation,
+consume part of its budget, exceed the budget and let it expire. Record the
+observed state transitions. Do not use a real payment for this check.

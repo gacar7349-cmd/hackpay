@@ -21,6 +21,59 @@ import { SecurityControlPlane } from "../dist-test/security/control-plane.js";
 import { SecurityLifecycle } from "../dist-test/security/security-lifecycle.js";
 import { SecurityOperationsCenter } from "../dist-test/security/siem.js";
 import { SecurityPolicyEngine } from "../dist-test/security/security-policy.js";
+import { EnterpriseRuntime } from "../dist-test/enterprise/runtime.js";
+import { OperationService } from "../dist-test/gameplay/operations.js";
+import { PaymentSandboxService } from "../dist-test/gameplay/payment-sandbox.js";
+
+const ENTERPRISE_SERVICES = [
+  {
+    serviceId: "gateway",
+    hostname: "gateway.hackpay.test",
+    ip: "10.99.0.1",
+    zone: "DMZ",
+    public: true,
+    version: "0.0.1",
+    capacity: 4,
+    queueLimit: 2,
+    timeoutMs: 20,
+    retryLimit: 1,
+    dependencies: ["auth", "payments"],
+    allowedCallers: [],
+  },
+  {
+    serviceId: "auth",
+    hostname: "auth.hackpay.test",
+    ip: "10.99.0.2",
+    zone: "APPLICATION",
+    public: false,
+    version: "0.0.1",
+    capacity: 2,
+    queueLimit: 1,
+    timeoutMs: 20,
+    retryLimit: 1,
+    dependencies: [],
+    allowedCallers: ["gateway"],
+  },
+];
+
+function securitySetup(now = () => 1700000000000) {
+  const identities = new IdentityService(now);
+  const policies = new SecurityPolicyEngine(now);
+  const firewall = new LogicalFirewall(policies);
+  const soc = new SecurityOperationsCenter(now);
+  const forensics = new ForensicsService(now);
+  const incidents = new IncidentResponseService(now);
+  const lifecycle = new SecurityLifecycle(now, soc);
+  return new SecurityControlPlane(
+    identities,
+    policies,
+    firewall,
+    soc,
+    forensics,
+    incidents,
+    lifecycle,
+  );
+}
 
 function setup() {
   const backend = new OfflineBackend();
@@ -842,4 +895,154 @@ test("security admin endpoints expose bounded control-plane data", async () => {
   );
   assert.equal(status.status, 200);
   assert.equal(policiesResponse.body.rules.length, 4);
+});
+
+test("enterprise registry exposes services, employees and support workflow", () => {
+  let now = 1_700_000_000_000;
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const payments = new PaymentService(backend, () => now);
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+  const runtime = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security: securitySetup(() => now),
+    serviceDefinitions: ENTERPRISE_SERVICES,
+    now: () => now,
+  });
+
+  assert.equal(runtime.registry.listServices().length, 2);
+  assert.equal(runtime.registry.listEmployees().length, 4);
+  const ticket = runtime.createTicket({
+    title: "Merchant cannot reach checkout",
+    category: "technical",
+    priority: "P2",
+    reporter: "merchant-demo",
+    serviceId: "gateway",
+  });
+  runtime.tickets.assign(ticket.ticketId, "emp_infra_01", "service-desk");
+  const inProgress = runtime.tickets.transition(
+    ticket.ticketId,
+    "in_progress",
+    "emp_infra_01",
+  );
+  assert.equal(inProgress.assignee, "emp_infra_01");
+  assert.equal(inProgress.status, "in_progress");
+
+  const maintenance = runtime.maintenance.schedule({
+    serviceId: "gateway",
+    title: "Gateway certificate rotation",
+    startsAt: now + 100,
+    endsAt: now + 200,
+    owner: "emp_infra_01",
+  });
+  now += 100;
+  assert.equal(runtime.maintenance.refresh()[0].status, "active");
+  now += 100;
+  assert.equal(runtime.maintenance.refresh()[0].status, "completed");
+  assert.equal(maintenance.serviceId, "gateway");
+});
+
+test("enterprise portals share consistent masked merchant data", () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "merchant",
+    iban: "HPMERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const payments = new PaymentService(backend, () => 1700000000000);
+  const merchant = payments.registerMerchant({
+    name: "Portal Shop",
+    settlementAccountId: "merchant",
+  });
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+  const runtime = new EnterpriseRuntime({
+    backend,
+    payments,
+    mesh,
+    security: securitySetup(),
+    serviceDefinitions: ENTERPRISE_SERVICES,
+  });
+
+  const portal = runtime.getMerchantPortal(merchant.merchantId);
+  assert.equal(portal.merchant.name, "Portal Shop");
+  assert.notEqual(portal.merchant.apiKey, merchant.apiKey);
+  assert.equal(
+    runtime.getDeveloperPortal().mode,
+    "offline-test / creator-online-contract",
+  );
+  assert.equal(runtime.getPublicStatus().services.length, 2);
+  assert.equal(runtime.getAdminPortal().error, "admin authorization required");
+  assert.equal(
+    runtime.getAdminPortal("hackpay-local-admin").services.length,
+    2,
+  );
+});
+
+test("payment sandbox quarantines anomalies without changing the ledger", () => {
+  const backend = new OfflineBackend();
+  backend.createAccount({
+    accountId: "buyer",
+    iban: "HPBUYER",
+    owner: "Buyer",
+    balance: 500,
+  });
+  const soc = new SecurityOperationsCenter(() => 1700000000000);
+  const sandbox = new PaymentSandboxService(() => 1700000000000, soc);
+  const payment = sandbox.create({
+    playerIdentityId: "player-demo",
+    recipient: "merchant-demo",
+    amount: 125,
+  });
+  const quarantined = sandbox.injectAnomaly(
+    payment.sandboxPaymentId,
+    "recipient_mismatch",
+    "attacker-demo",
+  );
+  assert.equal(quarantined.state, "quarantined");
+  assert.equal(soc.listEvents()[0].category, "payment_integrity");
+  assert.equal(backend.getLedgerTransactions().length, 0);
+  assert.equal(backend.getAccount("buyer").balance, 500);
+  assert.throws(
+    () => sandbox.complete(payment.sandboxPaymentId),
+    /not ready to complete/,
+  );
+  assert.equal(
+    sandbox.complete(sandbox.restore(payment.sandboxPaymentId).sandboxPaymentId)
+      .state,
+    "completed",
+  );
+});
+
+test("virtual operations enforce budgets and expire deterministically", () => {
+  let now = 1_700_000_000_000;
+  const operations = new OperationService(() => now);
+  const operation = operations.create({
+    playerIdentityId: "player-demo",
+    resourceIds: ["gateway", "risk"],
+    prerequisites: ["network-observation", "valid-evidence"],
+    expiresAt: now + 100,
+    resourceBudget: 10,
+  });
+  operations.start(operation.operationId);
+  operations.consume(operation.operationId, 6, "correlated-request");
+  assert.throws(
+    () => operations.consume(operation.operationId, 5, "over-budget"),
+    /budget exceeded/,
+  );
+  now += 100;
+  assert.equal(operations.refresh()[0].state, "expired");
 });
