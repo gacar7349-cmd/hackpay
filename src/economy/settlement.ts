@@ -91,7 +91,13 @@ export class SettlementEngine {
 
   process(batchId: string): SettlementBatch {
     const batch = this.require(batchId);
-    if (batch.status === "settled") return clone(batch);
+    if (batch.status === "settled") {
+      // Older batches may have been marked settled before the final
+      // clearing/payables entries were introduced. The treasury references
+      // make this repair safe and idempotent after a reload.
+      this.finalizePayout(batch);
+      return clone(batch);
+    }
     batch.status = "processing";
     batch.attempts += 1;
     try {
@@ -112,6 +118,7 @@ export class SettlementEngine {
           amount: batch.fees,
           periodId: batch.periodId,
         });
+      this.finalizePayout(batch);
       batch.status = "settled";
       batch.settledAt = this.now();
       batch.failureReason = undefined;
@@ -122,6 +129,27 @@ export class SettlementEngine {
     }
     this.persist();
     return clone(batch);
+  }
+
+  private finalizePayout(batch: SettlementBatch): void {
+    if (batch.net > 0)
+      this.treasury.post({
+        reference: `payout:${batch.batchId}`,
+        description: `Merchant payout for ${batch.merchantId}`,
+        debitAccountId: "treasury.merchant_payables",
+        creditAccountId: "treasury.settlement_clearing",
+        amount: batch.net,
+        periodId: batch.periodId,
+      });
+    if (batch.fees > 0)
+      this.treasury.post({
+        reference: `fee-settlement:${batch.batchId}`,
+        description: `Settlement fee transfer for ${batch.merchantId}`,
+        debitAccountId: "treasury.operating_cash",
+        creditAccountId: "treasury.settlement_clearing",
+        amount: batch.fees,
+        periodId: batch.periodId,
+      });
   }
 
   reconcile(

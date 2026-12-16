@@ -1744,6 +1744,13 @@ test("settlement, economic incident costs and bounty validation are bounded", ()
   assert.equal(batch.net, 90);
   assert.equal(settlement.process(batch.batchId).status, "settled");
   assert.equal(settlement.process(batch.batchId).attempts, 1);
+  assert.deepEqual(treasury.getLiquidity(), {
+    availableCash: 10010,
+    reservedCash: 0,
+    settlementClearing: 0,
+    merchantPayables: 0,
+    riskReserves: 0,
+  });
   const impacts = new EconomicImpactService(treasury, now);
   impacts.record({
     type: "security_cost",

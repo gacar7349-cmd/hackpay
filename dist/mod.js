@@ -5251,7 +5251,10 @@ var SettlementEngine = class {
   }
   process(batchId) {
     const batch = this.require(batchId);
-    if (batch.status === "settled") return clone3(batch);
+    if (batch.status === "settled") {
+      this.finalizePayout(batch);
+      return clone3(batch);
+    }
     batch.status = "processing";
     batch.attempts += 1;
     try {
@@ -5272,6 +5275,7 @@ var SettlementEngine = class {
           amount: batch.fees,
           periodId: batch.periodId
         });
+      this.finalizePayout(batch);
       batch.status = "settled";
       batch.settledAt = this.now();
       batch.failureReason = void 0;
@@ -5281,6 +5285,26 @@ var SettlementEngine = class {
     }
     this.persist();
     return clone3(batch);
+  }
+  finalizePayout(batch) {
+    if (batch.net > 0)
+      this.treasury.post({
+        reference: `payout:${batch.batchId}`,
+        description: `Merchant payout for ${batch.merchantId}`,
+        debitAccountId: "treasury.merchant_payables",
+        creditAccountId: "treasury.settlement_clearing",
+        amount: batch.net,
+        periodId: batch.periodId
+      });
+    if (batch.fees > 0)
+      this.treasury.post({
+        reference: `fee-settlement:${batch.batchId}`,
+        description: `Settlement fee transfer for ${batch.merchantId}`,
+        debitAccountId: "treasury.operating_cash",
+        creditAccountId: "treasury.settlement_clearing",
+        amount: batch.fees,
+        periodId: batch.periodId
+      });
   }
   reconcile(payments) {
     return [...this.batches.values()].map((batch) => {
