@@ -17,3 +17,12 @@ Zahlungen, Ledger-Buchungen, Idempotenzreferenzen, Kontostände und Reward-Anspr
 ## Scheduler
 
 Der Scheduler arbeitet ereignis-/fälligkeitsbasiert. Es gibt keinen Timer pro Spieler oder Job. `runDue()` verarbeitet nur fällige Jobs und persistiert die Änderungen gebündelt.
+
+## Phase-9-Scheduler-Grenzen
+
+Der Standard-Scheduler verarbeitet höchstens 50 Jobs beziehungsweise 50
+Runtime-Einheiten pro Aufruf. Die Auswahl wird nach Besitzer-Identität
+abwechselnd verteilt. Überschüssige Jobs werden auf den nächsten Lauf
+zurückgestellt und nicht verworfen. Ereignisjobs werden über
+`triggerEvent()` ausgeführt; die Runtime verbindet derzeit die bestätigten
+Payment-Events `payment.created`, `payment.paid` und `payment.refunded`.

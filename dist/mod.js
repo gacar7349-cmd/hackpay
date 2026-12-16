@@ -4402,6 +4402,15 @@ var VirtualJobManager = class {
     const job = this.jobs.get(jobId);
     return job ? cloneJob(job) : void 0;
   }
+  defer(jobId, at = this.now()) {
+    const job = this.require(jobId);
+    if (job.state !== "running") throw new Error("Only running jobs can defer");
+    job.state = "scheduled";
+    job.startedAt = void 0;
+    job.nextRunAt = job.kind === "event" ? Number.MAX_SAFE_INTEGER : at;
+    this.persist();
+    return cloneJob(job);
+  }
   listByOwner(ownerIdentityId) {
     const jobs = [];
     for (const job of this.jobs.values()) {
@@ -4460,9 +4469,14 @@ function cloneJob(job) {
 
 // src/player-tools/job-scheduler.ts
 var PlayerJobScheduler = class {
-  constructor(jobs, handlers) {
+  constructor(jobs, handlers, options = {}) {
     this.jobs = jobs;
     this.handlers = handlers;
+    __publicField(this, "maxBatchSize");
+    __publicField(this, "maxRuntimeUnits");
+    __publicField(this, "ownerCursor", 0);
+    this.maxBatchSize = positiveLimit(options.maxBatchSize, 50);
+    this.maxRuntimeUnits = positiveLimit(options.maxRuntimeUnits, 50);
   }
   scheduleOnce(input) {
     return this.jobs.create({ ...input, kind: "once" });
@@ -4487,15 +4501,28 @@ var PlayerJobScheduler = class {
     return this.jobs.fail(jobId, reason, at);
   }
   runDue(runtime, at = Date.now()) {
-    const due = this.jobs.due(at);
+    return this.execute(runtime, this.jobs.due(at), at);
+  }
+  triggerEvent(runtime, eventType, at = Date.now()) {
+    return this.execute(runtime, this.jobs.trigger(eventType, at), at);
+  }
+  execute(runtime, due, at) {
+    const selected = this.selectFairBatch(due);
+    const selectedIds = new Set(selected.map((job) => job.jobId));
     const summary = {
-      processed: due.length,
+      processed: selected.length,
       completed: 0,
       failed: 0,
-      jobIds: due.map((job) => job.jobId)
+      deferred: due.length - selected.length,
+      runtimeUnits: 0,
+      jobIds: selected.map((job) => job.jobId)
     };
     this.jobs.batch(() => {
       for (const job of due) {
+        if (!selectedIds.has(job.jobId)) {
+          this.jobs.defer(job.jobId, at);
+          continue;
+        }
         try {
           if (!this.handlers)
             throw new Error("No player job handler registry configured");
@@ -4503,6 +4530,7 @@ var PlayerJobScheduler = class {
           this.jobs.addResult(job.jobId, result);
           this.jobs.complete(job.jobId, 1, at);
           summary.completed += 1;
+          summary.runtimeUnits += 1;
         } catch (error) {
           this.jobs.fail(
             job.jobId,
@@ -4515,10 +4543,37 @@ var PlayerJobScheduler = class {
     });
     return summary;
   }
+  selectFairBatch(due) {
+    const limit = Math.min(this.maxBatchSize, this.maxRuntimeUnits);
+    if (due.length <= limit) return due;
+    const owners = [...new Set(due.map((job) => job.ownerIdentityId))].sort();
+    const selected = [];
+    let offset = owners.length ? this.ownerCursor % owners.length : 0;
+    while (selected.length < limit) {
+      let added = false;
+      for (let index = 0; index < owners.length && selected.length < limit; index += 1) {
+        const owner = owners[(offset + index) % owners.length];
+        const job = due.find(
+          (candidate) => candidate.ownerIdentityId === owner && !selected.some((entry) => entry.jobId === candidate.jobId)
+        );
+        if (job) {
+          selected.push(job);
+          added = true;
+        }
+      }
+      if (!added) break;
+      offset = (offset + 1) % Math.max(owners.length, 1);
+    }
+    this.ownerCursor = offset;
+    return selected;
+  }
   state(jobId) {
     return this.jobs.get(jobId)?.state;
   }
 };
+function positiveLimit(value, fallback) {
+  return Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 
 // src/player-tools/job-handlers.ts
 var PlayerJobHandlerRegistry = class {
@@ -6581,6 +6636,9 @@ var EnterpriseRuntime = class {
       })
     };
   }
+  runEventJobs(eventType) {
+    return this.jobScheduler.triggerEvent(this, eventType, this.now());
+  }
   createPlayerOperation(input) {
     const capability = this.capabilities.require(
       input.playerIdentityId,
@@ -7371,6 +7429,7 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
     this.ensureNetworkHost(this.shopServerIp, "shop-demo.test");
     this.unsubscribeInternal = [
       extensions.on("payment.created", ({ payment, merchant }) => {
+        enterprise.runEventJobs("payment.created");
         if (!payment || !merchant) return;
         const scenario = scenarios.issueForPayment(payment);
         monitor.record(
@@ -7390,6 +7449,7 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
         });
       }),
       extensions.on("payment.paid", ({ payment, merchant }) => {
+        enterprise.runEventJobs("payment.paid");
         if (payment) enterprise.recordPaymentCapture(payment);
         if (!payment || !merchant?.webhookUrl || !merchant.webhookSecret)
           return;
@@ -7400,6 +7460,9 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
           extensions,
           monitor
         );
+      }),
+      extensions.on("payment.refunded", () => {
+        enterprise.runEventJobs("payment.refunded");
       })
     ];
     this.unsubscribeBankTransfer = import_hackhub_content_sdk6.Events.on("Bank.Transfer", (transfer) => {

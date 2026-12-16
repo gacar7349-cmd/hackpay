@@ -265,6 +265,16 @@ export class VirtualJobManager {
     return job ? cloneJob(job) : undefined;
   }
 
+  defer(jobId: string, at = this.now()): VirtualJob {
+    const job = this.require(jobId);
+    if (job.state !== "running") throw new Error("Only running jobs can defer");
+    job.state = "scheduled";
+    job.startedAt = undefined;
+    job.nextRunAt = job.kind === "event" ? Number.MAX_SAFE_INTEGER : at;
+    this.persist();
+    return cloneJob(job);
+  }
+
   listByOwner(ownerIdentityId: string): VirtualJob[] {
     const jobs: VirtualJob[] = [];
     for (const job of this.jobs.values()) {

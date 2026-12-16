@@ -357,6 +357,7 @@ export default class HackPayMod extends Bootstrap {
 
     this.unsubscribeInternal = [
       extensions.on("payment.created", ({ payment, merchant }) => {
+        enterprise.runEventJobs("payment.created");
         if (!payment || !merchant) return;
         const scenario = scenarios.issueForPayment(payment);
         monitor.record(
@@ -376,6 +377,7 @@ export default class HackPayMod extends Bootstrap {
         });
       }),
       extensions.on("payment.paid", ({ payment, merchant }) => {
+        enterprise.runEventJobs("payment.paid");
         if (payment) enterprise.recordPaymentCapture(payment);
         if (!payment || !merchant?.webhookUrl || !merchant.webhookSecret)
           return;
@@ -386,6 +388,9 @@ export default class HackPayMod extends Bootstrap {
           extensions,
           monitor,
         );
+      }),
+      extensions.on("payment.refunded", () => {
+        enterprise.runEventJobs("payment.refunded");
       }),
     ];
 

@@ -2052,6 +2052,8 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     processed: 1,
     completed: 1,
     failed: 0,
+    deferred: 0,
+    runtimeUnits: 1,
     jobIds: [job.jobId],
   });
   const stored = jobs.list().find((candidate) => candidate.jobId === job.jobId);
@@ -2073,6 +2075,8 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     processed: 1,
     completed: 0,
     failed: 1,
+    deferred: 0,
+    runtimeUnits: 0,
     jobIds: [unsupported.jobId],
   });
   assert.equal(
@@ -2080,6 +2084,52 @@ test("player jobs execute only allowlisted handlers and store results", () => {
       .state,
     "failed",
   );
+
+  const eventJob = scheduler.scheduleEvent({
+    ownerIdentityId: "player-demo",
+    permissions: [],
+    eventType: "payment.created",
+    runtimeBudget: 1,
+    taskType: "notification",
+    taskInput: { message: "event job" },
+  });
+  assert.equal(jobs.get(eventJob.jobId).state, "scheduled");
+  const eventSummary = scheduler.triggerEvent(
+    { getPublicStatus: () => ({ services: [] }) },
+    "payment.created",
+    1700000000003,
+  );
+  assert.equal(eventSummary.completed, 1);
+  assert.equal(jobs.get(eventJob.jobId).state, "completed");
+
+  const limitedJobs = new VirtualJobManager(() => 1700000000000);
+  const limitedScheduler = new PlayerJobScheduler(limitedJobs, handlers, {
+    maxBatchSize: 1,
+    maxRuntimeUnits: 1,
+  });
+  for (const owner of ["player-a", "player-b"]) {
+    limitedJobs.create({
+      ownerIdentityId: owner,
+      permissions: [],
+      kind: "once",
+      firstRunAt: 1700000000001,
+      runtimeBudget: 1,
+      taskType: "notification",
+      taskInput: { message: owner },
+    });
+  }
+  const firstLimited = limitedScheduler.runDue(
+    { getPublicStatus: () => ({ services: [] }) },
+    1700000000001,
+  );
+  assert.equal(firstLimited.processed, 1);
+  assert.equal(firstLimited.deferred, 1);
+  const secondLimited = limitedScheduler.runDue(
+    { getPublicStatus: () => ({ services: [] }) },
+    1700000000001,
+  );
+  assert.equal(secondLimited.processed, 1);
+  assert.equal(secondLimited.deferred, 0);
 });
 
 test("expert scenarios require evidence, persist progress and expose five playable paths", () => {

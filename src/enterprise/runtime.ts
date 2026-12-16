@@ -680,6 +680,10 @@ export class EnterpriseRuntime {
     };
   }
 
+  runEventJobs(eventType: string) {
+    return this.jobScheduler.triggerEvent(this, eventType, this.now());
+  }
+
   createPlayerOperation(input: Parameters<OperationService["create"]>[0]) {
     const capability = this.capabilities.require(
       input.playerIdentityId,
