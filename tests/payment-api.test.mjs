@@ -926,6 +926,34 @@ test("security admin endpoints expose bounded control-plane data", async () => {
   assert.equal(policiesResponse.body.rules.length, 4);
 });
 
+test("admin topology route remains registered with the service mesh", async () => {
+  const mesh = new ServiceMesh({
+    fetch: async () => ({ status: 200, body: "ok" }),
+  });
+  for (const definition of ENTERPRISE_SERVICES) mesh.register(definition);
+
+  const api = new HackPayApi(
+    new PaymentService(new OfflineBackend()),
+    "admin-test",
+    undefined,
+    undefined,
+    mesh,
+  );
+  const response = await request(
+    api,
+    "GET",
+    "/v1/monitor/topology",
+    undefined,
+    {
+      "x-admin-key": "admin-test",
+    },
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(response.body.success, true);
+  assert.equal(response.body.services.length, ENTERPRISE_SERVICES.length);
+});
+
 test("enterprise registry exposes services, employees and support workflow", () => {
   let now = 1_700_000_000_000;
   const backend = new OfflineBackend();

@@ -9,15 +9,26 @@ npm run typecheck
 npm run build
 ```
 
-The build is written to `dist/mod.js`. HackHub mods are installed by copying
-the contents of `dist` into the mod folder, not by copying the TypeScript
-source tree.
+The build is written to `dist/mod.js`. HackHub loads the bundled entry point
+as `dist/mod.js` inside the mod folder. Use the verified deployment script
+after every build:
+
+```powershell
+npm run build
+npm run deploy:local
+```
+
+The script copies `dist\*` into the mod folder's `dist` directory and compares
+the SHA-256 hash of the source and installed `dist\mod.js`.
 
 ```powershell
 $target = 'C:\Program Files (x86)\Steam\steamapps\common\Hackhub\mods\hackpay'
 New-Item -ItemType Directory -Force -Path $target | Out-Null
-Copy-Item -Path 'dist\*' -Destination $target -Recurse -Force
+New-Item -ItemType Directory -Force -Path (Join-Path $target 'dist') | Out-Null
+Copy-Item -Path 'dist\*' -Destination (Join-Path $target 'dist') -Recurse -Force
 ```
+
+Set `HACKHUB_MOD_DIR` to deploy to another local installation path.
 
 Keep the source repository and the installed build separate. No files outside
 the target mod directory are removed by this procedure. Restart HackHub or
