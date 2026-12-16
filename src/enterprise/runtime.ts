@@ -12,6 +12,7 @@ import { VirtualAssetRegistry } from "../gameplay/virtual-assets.js";
 import { OperationStore } from "../gameplay/operation-store.js";
 import { VirtualJobManager } from "../player-tools/job-manager.js";
 import { PlayerJobScheduler } from "../player-tools/job-scheduler.js";
+import { PlayerJobHandlerRegistry } from "../player-tools/job-handlers.js";
 import { PlayerCapabilityService } from "../player-tools/permissions.js";
 import { PlayerDeveloperApi } from "../player-tools/developer-api.js";
 import { EventQueryEngine } from "../observability/event-query.js";
@@ -20,6 +21,14 @@ import {
   CURRENT_STATE_SCHEMA,
   migrateState,
 } from "../persistence/migrations.js";
+import { BillingPeriodService } from "../economy/billing-periods.js";
+import { EnterpriseTreasury } from "../economy/treasury.js";
+import { BudgetService, type BudgetDepartment } from "../economy/budgets.js";
+import { MerchantEconomyService } from "../economy/merchant-economy.js";
+import { SettlementEngine } from "../economy/settlement.js";
+import { LiquidityService } from "../economy/liquidity.js";
+import { EconomicImpactService } from "../economy/economic-events.js";
+import { BountyPlatform } from "../economy/bounty-platform.js";
 
 export interface EnterpriseRuntimeOptions {
   backend: OfflineBackend;
@@ -45,6 +54,15 @@ export class EnterpriseRuntime {
   readonly capabilities: PlayerCapabilityService;
   readonly eventQueries: EventQueryEngine;
   readonly developerApi: PlayerDeveloperApi;
+  readonly billingPeriods: BillingPeriodService;
+  readonly treasury: EnterpriseTreasury;
+  readonly budgets: BudgetService;
+  readonly merchants: MerchantEconomyService;
+  readonly settlements: SettlementEngine;
+  readonly liquidity: LiquidityService;
+  readonly economicImpacts: EconomicImpactService;
+  readonly bounties: BountyPlatform;
+  readonly jobHandlers: PlayerJobHandlerRegistry;
   private readonly now: () => number;
   private readonly adminKey: string;
   private readonly stateStore?: StateStore;
@@ -64,9 +82,54 @@ export class EnterpriseRuntime {
         : undefined,
     );
     this.jobs = new VirtualJobManager(this.now, options.stateStore, "jobs");
-    this.jobScheduler = new PlayerJobScheduler(this.jobs);
+    this.jobHandlers = new PlayerJobHandlerRegistry();
+    this.jobHandlers.registerBuiltIns();
+    this.jobScheduler = new PlayerJobScheduler(this.jobs, this.jobHandlers);
     this.assets = new VirtualAssetRegistry(this.now);
     this.rewards = new GameplayRewardLedger(this.now, options.stateStore);
+    this.billingPeriods = new BillingPeriodService(
+      this.now,
+      options.stateStore,
+    );
+    const period = this.billingPeriods.ensureCurrent();
+    this.treasury = new EnterpriseTreasury(this.now, options.stateStore);
+    this.treasury.fund(
+      100000,
+      "enterprise:phase6:opening-capital",
+      period.periodId,
+    );
+    this.budgets = new BudgetService(this.now, options.stateStore);
+    const departmentBudgets: Array<[BudgetDepartment, number]> = [
+      ["Engineering", 15000],
+      ["Infrastructure", 20000],
+      ["Security", 25000],
+      ["Finance", 12000],
+      ["Support", 8000],
+      ["Compliance", 9000],
+      ["Operations", 14000],
+      ["Research", 10000],
+    ];
+    for (const [department, allocated] of departmentBudgets)
+      this.budgets.ensure(
+        { department, periodId: period.periodId, allocated },
+        `budget:${period.periodId}:${department.toLowerCase()}`,
+      );
+    this.merchants = new MerchantEconomyService(options.stateStore);
+    for (const merchant of options.payments.getMerchants())
+      this.merchants.register(merchant, period.periodId);
+    this.settlements = new SettlementEngine(
+      this.treasury,
+      this.merchants,
+      this.now,
+      options.stateStore,
+    );
+    this.liquidity = new LiquidityService(this.treasury);
+    this.economicImpacts = new EconomicImpactService(
+      this.treasury,
+      this.now,
+      options.stateStore,
+    );
+    this.bounties = new BountyPlatform(this.budgets, this.rewards, this.now);
     this.capabilities = new PlayerCapabilityService();
     this.capabilities.register({
       identityId: "player-demo",
@@ -164,6 +227,8 @@ export class EnterpriseRuntime {
         "POST /v1/payments/{id}/confirm",
         "POST /v1/payments/{id}/capture",
         "POST /v1/payments/{id}/refund",
+        "GET /v1/admin/economy",
+        "GET /v1/admin/settlements",
       ],
       authentication: ["x-api-key", "x-checkout-token", "Idempotency-Key"],
       apiVersions: ["v1"],
@@ -312,6 +377,12 @@ export class EnterpriseRuntime {
       jobs: this.jobs.list(),
       virtualAssets: this.assets.list(),
       rewards: this.rewards.list(),
+      economy: this.getFinancialOperationsData(),
+      budgets: this.budgets.list(),
+      bounties: {
+        bounties: this.bounties.listBounties(),
+        reports: this.bounties.listReports(),
+      },
     };
   }
 
@@ -363,13 +434,29 @@ export class EnterpriseRuntime {
   }
 
   getFinancialOperationsData() {
+    const payments = this.options.payments.getPayments();
+    const period = this.billingPeriods.ensureCurrent();
     return {
-      payments: this.options.payments.getPayments(),
+      payments,
       checkoutSessions: this.options.payments.getCheckoutSessions(),
       ledger: this.options.backend.getLedgerTransactions(),
       accounts: ["player-demo", "merchant-demo"]
         .map((accountId) => this.options.backend.getAccount(accountId))
         .filter(Boolean),
+      treasury: {
+        accounts: this.treasury.listAccounts(),
+        entries: this.treasury.listEntries(),
+        reconciliation: this.treasury.reconcile(),
+      },
+      budgets: this.budgets.list(),
+      merchantContracts: this.merchants.list(),
+      settlements: this.settlements.list(),
+      liquidity: this.liquidity.forecast({
+        expectedRevenue: 0,
+        expectedExpenses: 0,
+      }),
+      billingPeriod: period,
+      economicEvents: this.economicImpacts.list(),
     };
   }
 
@@ -389,6 +476,10 @@ export class EnterpriseRuntime {
       jobs: this.jobs.list(),
       virtualAssets: this.assets.list(),
       rewards: this.rewards.list(),
+      bounties: {
+        bounties: this.bounties.listBounties(),
+        reports: this.bounties.listReports(),
+      },
     };
   }
 
@@ -396,13 +487,40 @@ export class EnterpriseRuntime {
     this.syncFromMesh();
     this.maintenance.refresh();
     this.operations.refresh();
-    const dueJobs = this.jobs.due();
+    const beforeJobs = this.jobs
+      .list()
+      .filter(
+        (job) => job.state === "scheduled" || job.state === "restored",
+      ).length;
+    this.jobScheduler.runDue(this, this.now());
+    const period = this.billingPeriods.ensureCurrent();
+    for (const alert of this.options.security.soc
+      .listAlerts()
+      .filter((candidate) => candidate.status !== "closed")) {
+      const amount =
+        alert.severity === "critical"
+          ? 250
+          : alert.severity === "high"
+            ? 100
+            : 25;
+      this.economicImpacts.record({
+        type: "security_cost",
+        sourceId: alert.alertId,
+        amount,
+        periodId: period.periodId,
+        budgetId: `budget:${period.periodId}:security`,
+      });
+    }
     this.saveState();
     return {
       tickets: this.syncSecurityTickets(),
       serviceCount: this.registry.listServices().length,
       operations: this.operations.list().length,
-      dueJobs: dueJobs.length,
+      dueJobs: beforeJobs,
+      economy: this.liquidity.forecast({
+        expectedRevenue: 0,
+        expectedExpenses: 0,
+      }),
     };
   }
 

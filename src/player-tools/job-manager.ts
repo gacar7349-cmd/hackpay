@@ -34,7 +34,17 @@ export interface VirtualJob {
   runCount: number;
   expiresAt?: number;
   eventType?: string;
+  taskType?: string;
+  taskInput?: Record<string, unknown>;
+  results: JobResult[];
   failures: string[];
+}
+
+export interface JobResult {
+  resultId: string;
+  taskType: string;
+  completedAt: number;
+  output: Record<string, unknown>;
 }
 
 export interface JobManagerState {
@@ -76,6 +86,8 @@ export class VirtualJobManager {
     maxRuns?: number;
     expiresAt?: number;
     eventType?: string;
+    taskType?: string;
+    taskInput?: Record<string, unknown>;
   }): VirtualJob {
     if (input.firstRunAt <= this.now())
       throw new Error("Job must start in the future");
@@ -107,6 +119,9 @@ export class VirtualJobManager {
       runCount: 0,
       expiresAt: input.expiresAt,
       eventType: input.eventType,
+      taskType: input.taskType,
+      taskInput: input.taskInput ? { ...input.taskInput } : undefined,
+      results: [],
       failures: [],
     };
     this.jobs.set(job.jobId, job);
@@ -167,6 +182,16 @@ export class VirtualJobManager {
     job.lastRunAt = at;
     job.failures.push(reason);
     if (job.failures.length > 10) job.failures.shift();
+    this.persist();
+    return cloneJob(job);
+  }
+
+  addResult(jobId: string, result: JobResult): VirtualJob {
+    const job = this.require(jobId);
+    if (job.state !== "running")
+      throw new Error("Only running jobs can receive a result");
+    job.results.push({ ...result, output: { ...result.output } });
+    if (job.results.length > 10) job.results.shift();
     this.persist();
     return cloneJob(job);
   }
@@ -262,6 +287,11 @@ function cloneJob(job: VirtualJob): VirtualJob {
   return {
     ...job,
     permissions: [...job.permissions],
+    taskInput: job.taskInput ? { ...job.taskInput } : undefined,
+    results: (job.results ?? []).map((result) => ({
+      ...result,
+      output: { ...result.output },
+    })),
     failures: [...job.failures],
   };
 }

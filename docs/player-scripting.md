@@ -1,48 +1,7 @@
-# Player scripting
+# Player Tooling und Scripting-Grenzen
 
-The installed Content SDK supports TypeScript/JavaScript mod code and the game
-exposes terminal tools such as `curl`, `nslookup` and `nmap`. Phase 4 does not
-claim that arbitrary player scripts can import private HackPay classes. The
-supported player-facing contract is the HTTP surface and the documented
-in-game applications.
+`VirtualJobManager` speichert weiterhin Job-Metadaten. Phase 6 ergänzt eine Allowlist aus sicheren Handlern: Event Query, Aggregation, Service Monitor, Sandbox Analyse, Operationsüberwachung, Händlerbericht, Settlement-Bericht und Benachrichtigung.
 
-Compatible integrations should:
+Ein Job wählt `taskType` und JSON-`taskInput`; der Mod evaluiert weder JavaScript noch TypeScript aus Spielerdaten. Native RabbitOS-Skripte sind eine getrennte Laufzeit und werden dadurch nicht simuliert. Ein vollständiger Spielerskript-Interpreter ist nicht Teil dieses Mods.
 
-1. use the public checkout or payment endpoints;
-2. retain the returned payment or checkout ID;
-3. use idempotency keys for retryable writes;
-4. treat `503` as a failed or pending service operation, never as success;
-5. verify status transitions before capture or refund;
-6. keep credentials out of logs and screenshots.
-
-Creator-authorized scripts may later receive a narrow mission API for evidence
-and operation state. That API must be capability-based and server-validated;
-it must not expose the offline ledger or service tokens.
-
-Phase 5 supplies the following local endpoints for `player-demo`:
-
-```text
-GET  /v1/player/reference
-GET  /v1/player/events?page=1&page_size=25
-GET  /v1/player/operations
-POST /v1/player/operations
-GET  /v1/player/jobs
-POST /v1/player/jobs
-GET  /v1/player/sandbox
-```
-
-Use the `x-player-id` header. These endpoints are the documented player
-contract; they are not custom RabbitOS commands. RabbitOS scripts may use HTTP,
-JSON, explicit timeouts and their own retry policy. The mod does not promise
-that arbitrary script runtimes support filesystem access, background threads,
-process management or browser globals.
-
-Example compatible request:
-
-```text
-curl -H "x-player-id: player-demo" \
-  "http://hackpay.test/v1/player/events?source=security&page_size=10"
-```
-
-The returned events are bounded and redacted. A `403` means the capability
-profile does not permit the requested view.
+Spielerprogramme verwenden die öffentliche HTTP-Oberfläche, nicht private Klassen. Relevante lokale Endpunkte sind `GET /v1/player/reference`, `GET /v1/player/events`, `GET/POST /v1/player/operations`, `GET/POST /v1/player/jobs` und `GET /v1/player/sandbox`. Schreibvorgänge benötigen Idempotenz beziehungsweise begrenzte Ressourcen. Ein `503` darf nicht als erfolgreiche Zahlung behandelt werden; Zugangsdaten gehören nicht in Logs oder Screenshots.

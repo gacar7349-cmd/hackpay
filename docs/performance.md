@@ -1,37 +1,18 @@
-# Local performance measurement
+# Performance und Belastungstests
 
-This is a Node.js service-mesh harness measurement, not an in-game or
-multiplayer capacity claim.
+Die Phase-5-Abfrage bleibt als Regressionstest erhalten. Der Phase-6-Test ist als gemischter synthetischer Test vorgesehen: Gebührenberechnung, Event-Abfragen, Job-Metadaten, Budgetreservierungen, Rewards und Persistenz werden pro Identitätsgröße kombiniert.
 
-On 2026-12-16, 1,000 concurrent mock service calls were sent through a mesh
-with capacity `16`, queue limit `1024`, no retry and an immediate `200` mock
-response:
+Die Messung muss zwischen sequenzieller, asynchroner und echter paralleler Arbeit unterscheiden. Ergebnisse eines lokalen Tests sind keine Aussage über Multiplayer-Skalierbarkeit. Hardware, Node-Version, Datensatzgröße und Speicherverbrauch werden zusammen mit den Messwerten dokumentiert.
 
-```json
-{
-  "requests": 1000,
-  "exchanges": 250,
-  "elapsedMs": 15.96,
-  "status": "ok"
-}
-```
+## Phase-6-Lauf am 16.12.2026
 
-The exchange count is `250` because the audit log is intentionally bounded.
-The measurement excludes HackHub rendering, SDK network simulation, disk
-storage and multiplayer transport. It must not be extrapolated to a player or
-server concurrency limit.
-
-## Phase 5 synthetic tooling load
-
-`npm run loadtest` registers synthetic capability records and queries synthetic
-events for 100, 1,000 and 10,000 identities. The run on 2026-12-16 produced:
+Umgebung: Node.js `v24.16.0`, Windows, sequenzielle lokale Node-Ausführung, synthetische Daten, keine HackHub-Netzwerk- oder Multiplayer-Verbindung.
 
 ```text
-count   registrationMs   queryMs   returned   total
-100     0.226             0.414     25         50
-1000    0.573             0.604     25         500
-10000   10.422            1.031     25         500
+identities  elapsedMs  throughput/s  averageMs  medianMs  p95Ms  p99Ms  errors  heapUsedMb  persistenceMs
+100         5.514      18135.33      0.0448     0.0093    0.1695 1.4088 0       4.59        0.8124
+1000        41.119     24319.84      0.0383     0.0071    0.1707 0.7308 0       9.04        0.5511
+10000       367.227    27231.11      0.0355     0.0135    0.1303 0.2831 0       23.29       2.0863
 ```
 
-The query total is capped at 500 by design. These are Node.js synthetic
-measurements, not proof of in-game or multiplayer capacity.
+Der Hot Path ist bewusst in-memory; ein separater Snapshot-Schritt misst JSON-Persistenz. Das Ergebnis ist ein lokaler Regressionstest und kein Nachweis für 10.000 gleichzeitig verbundene Spieler.

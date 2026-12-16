@@ -154,6 +154,17 @@ var DoubleEntryLedger = class {
     );
     return transaction ? cloneTransaction(transaction) : void 0;
   }
+  exportState() {
+    return this.getTransactions();
+  }
+  restoreState(transactions) {
+    this.transactions.length = 0;
+    for (const transaction of transactions.slice(-1e3)) {
+      if (transaction.transactionId && transaction.reference && transaction.postings?.length >= 2) {
+        this.transactions.push(cloneTransaction(transaction));
+      }
+    }
+  }
 };
 function cloneTransaction(transaction) {
   return {
@@ -162,12 +173,57 @@ function cloneTransaction(transaction) {
   };
 }
 
+// src/persistence/migrations.ts
+var CURRENT_STATE_SCHEMA = 1;
+function migrateState(value, fallback, now) {
+  if (!value || typeof value !== "object") {
+    return {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: now,
+      data: fallback
+    };
+  }
+  const candidate = value;
+  if (candidate.schemaVersion === void 0) {
+    return {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: now,
+      data: candidate.data ?? value
+    };
+  }
+  if (candidate.schemaVersion !== CURRENT_STATE_SCHEMA) {
+    throw new Error(
+      `Unsupported HackPay state schema: ${candidate.schemaVersion}`
+    );
+  }
+  return {
+    schemaVersion: CURRENT_STATE_SCHEMA,
+    savedAt: typeof candidate.savedAt === "number" ? candidate.savedAt : now,
+    data: candidate.data ?? fallback
+  };
+}
+
 // src/core/offline-backend.ts
 var OfflineBackend = class {
-  constructor() {
+  constructor(store, now = () => Date.now()) {
+    this.store = store;
+    this.now = now;
     __publicField(this, "accounts", /* @__PURE__ */ new Map());
     __publicField(this, "transfers", /* @__PURE__ */ new Map());
     __publicField(this, "ledger", new DoubleEntryLedger());
+    const raw = store?.get("offline-backend");
+    if (!raw) return;
+    try {
+      this.restore(
+        migrateState(
+          raw,
+          { accounts: [], transfers: [], ledger: [] },
+          this.now()
+        ).data
+      );
+    } catch {
+      store?.remove("offline-backend");
+    }
   }
   createAccount(account) {
     if (this.accounts.has(account.accountId)) {
@@ -179,6 +235,7 @@ var OfflineBackend = class {
       );
     }
     this.accounts.set(account.accountId, { ...account });
+    this.persist();
   }
   getAccount(accountId) {
     const account = this.accounts.get(accountId);
@@ -215,13 +272,47 @@ var OfflineBackend = class {
       toAccountId: to.accountId,
       amount,
       description: input.description,
-      createdAt: Date.now()
+      createdAt: this.now()
     };
     if (input.idempotencyKey) this.transfers.set(input.idempotencyKey, receipt);
+    this.persist();
     return { ...receipt };
   }
   getLedgerTransactions() {
     return this.ledger.getTransactions();
+  }
+  getAccounts() {
+    return [...this.accounts.values()].map((account) => ({ ...account }));
+  }
+  exportState() {
+    return {
+      accounts: this.getAccounts(),
+      transfers: [...this.transfers.entries()].map(([key, receipt]) => ({
+        key,
+        receipt: { ...receipt }
+      })),
+      ledger: this.ledger.exportState()
+    };
+  }
+  restore(snapshot) {
+    for (const account of snapshot.accounts ?? []) {
+      if (account.accountId && Number.isSafeInteger(account.balance) && account.balance >= 0) {
+        this.accounts.set(account.accountId, { ...account });
+      }
+    }
+    for (const transfer of snapshot.transfers ?? []) {
+      if (transfer.key && transfer.receipt?.transferId && Number.isSafeInteger(transfer.receipt.amount)) {
+        this.transfers.set(transfer.key, { ...transfer.receipt });
+      }
+    }
+    this.ledger.restoreState(snapshot.ledger ?? []);
+  }
+  persist() {
+    this.store?.set("offline-backend", {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: this.exportState()
+    });
   }
 };
 function roundMoney(value) {
@@ -273,15 +364,36 @@ var PaymentError = class extends Error {
   }
 };
 var PaymentService = class {
-  constructor(backend, now = () => Date.now(), extensions = new ExtensionHost()) {
+  constructor(backend, now = () => Date.now(), extensions = new ExtensionHost(), store) {
     this.backend = backend;
     this.now = now;
     this.extensions = extensions;
+    this.store = store;
     __publicField(this, "merchants", /* @__PURE__ */ new Map());
     __publicField(this, "payments", /* @__PURE__ */ new Map());
     __publicField(this, "idempotency", /* @__PURE__ */ new Map());
     __publicField(this, "internalStates", /* @__PURE__ */ new Map());
     __publicField(this, "checkoutSessions", /* @__PURE__ */ new Map());
+    const raw = store?.get("payment-service");
+    if (raw) {
+      try {
+        this.restore(
+          migrateState(
+            raw,
+            {
+              merchants: [],
+              payments: [],
+              idempotency: [],
+              internalStates: [],
+              checkoutSessions: []
+            },
+            this.now()
+          ).data
+        );
+      } catch {
+        store?.remove("payment-service");
+      }
+    }
   }
   registerMerchant(input) {
     const name = input.name.trim();
@@ -309,6 +421,7 @@ var PaymentService = class {
       createdAt: this.now()
     };
     this.merchants.set(merchant.merchantId, merchant);
+    this.persist();
     this.extensions.emit({ name: "merchant.created", merchant });
     return { ...merchant };
   }
@@ -331,6 +444,7 @@ var PaymentService = class {
       throw new PaymentError("not_found", "Merchant not found", 404);
     }
     merchant.apiKey = `hp_test_${Random.id(24)}`;
+    this.persist();
     return { ...merchant };
   }
   createPayment(input) {
@@ -386,6 +500,7 @@ var PaymentService = class {
         fingerprint
       });
     }
+    this.persist();
     this.extensions.emit({
       name: "payment.created",
       payment: { ...payment },
@@ -414,6 +529,7 @@ var PaymentService = class {
       expiresAt: createdAt + 15 * 60 * 1e3
     };
     this.checkoutSessions.set(session.sessionId, session);
+    this.persist();
     this.extensions.emit({
       name: "checkout.created",
       payment,
@@ -430,6 +546,7 @@ var PaymentService = class {
     if (!session) return void 0;
     if (session.status === "open" && session.expiresAt <= this.now()) {
       session.status = "expired";
+      this.persist();
     }
     return { ...session };
   }
@@ -445,6 +562,7 @@ var PaymentService = class {
     this.confirmPayment(session.paymentId, buyerAccountId);
     session.status = "authorized";
     session.authorizedAt = this.now();
+    this.persist();
     return { ...session };
   }
   captureCheckoutSession(sessionId, merchantId) {
@@ -459,6 +577,7 @@ var PaymentService = class {
     const payment = this.capturePayment(session.paymentId);
     session.status = "completed";
     session.completedAt = this.now();
+    this.persist();
     return payment;
   }
   confirmPayment(paymentId, buyerAccountId) {
@@ -473,6 +592,7 @@ var PaymentService = class {
     payment.buyerAccountId = buyerAccountId;
     payment.status = "authorized";
     payment.updatedAt = this.now();
+    this.persist();
     this.extensions.emit({
       name: "payment.authorized",
       payment: { ...payment },
@@ -528,6 +648,7 @@ var PaymentService = class {
       this.transition(payment.paymentId, "AUTHORIZED");
       payment.status = "authorized";
       payment.updatedAt = this.now();
+      this.persist();
       throw error;
     }
     this.transition(payment.paymentId, "SETTLED");
@@ -539,6 +660,7 @@ var PaymentService = class {
       session.status = "completed";
       session.completedAt = payment.updatedAt;
     }
+    this.persist();
     this.extensions.emit({
       name: "payment.paid",
       payment: { ...payment },
@@ -569,6 +691,7 @@ var PaymentService = class {
     payment.refundTransferId = transfer.transferId;
     payment.status = "refunded";
     payment.updatedAt = this.now();
+    this.persist();
     this.extensions.emit({
       name: "payment.refunded",
       payment: { ...payment },
@@ -587,6 +710,20 @@ var PaymentService = class {
     return [...this.checkoutSessions.values()].map((session) => ({
       ...session
     }));
+  }
+  exportState() {
+    return {
+      merchants: this.getMerchants(),
+      payments: this.getPayments(),
+      idempotency: [...this.idempotency.entries()].map(([key, value]) => ({
+        key,
+        value: { ...value }
+      })),
+      internalStates: [...this.internalStates.entries()].map(
+        ([paymentId, state]) => ({ paymentId, state })
+      ),
+      checkoutSessions: this.getCheckoutSessions()
+    };
   }
   getInternalState(paymentId) {
     return this.internalStates.get(paymentId);
@@ -629,6 +766,29 @@ var PaymentService = class {
       );
     }
     this.internalStates.set(paymentId, to);
+  }
+  restore(snapshot) {
+    for (const merchant of snapshot.merchants ?? [])
+      if (merchant.merchantId && merchant.apiKey)
+        this.merchants.set(merchant.merchantId, { ...merchant });
+    for (const payment of snapshot.payments ?? [])
+      if (payment.paymentId && this.merchants.has(payment.merchantId))
+        this.payments.set(payment.paymentId, { ...payment });
+    for (const entry of snapshot.idempotency ?? [])
+      this.idempotency.set(entry.key, { ...entry.value });
+    for (const entry of snapshot.internalStates ?? [])
+      if (this.payments.has(entry.paymentId))
+        this.internalStates.set(entry.paymentId, entry.state);
+    for (const session of snapshot.checkoutSessions ?? [])
+      if (session.sessionId && this.payments.has(session.paymentId))
+        this.checkoutSessions.set(session.sessionId, { ...session });
+  }
+  persist() {
+    this.store?.set("payment-service", {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: this.exportState()
+    });
   }
 };
 
@@ -933,7 +1093,7 @@ var PlayerCapabilityService = class {
 
 // src/core/http-api.ts
 var HackPayApi = class {
-  constructor(service2, adminKey, monitor, scenarios, mesh, security, playerApi) {
+  constructor(service2, adminKey, monitor, scenarios, mesh, security, playerApi, enterprise) {
     this.service = service2;
     this.adminKey = adminKey;
     this.monitor = monitor;
@@ -941,6 +1101,7 @@ var HackPayApi = class {
     this.mesh = mesh;
     this.security = security;
     this.playerApi = playerApi;
+    this.enterprise = enterprise;
   }
   async handle(request) {
     try {
@@ -1025,7 +1186,9 @@ var HackPayApi = class {
           runtimeBudget: numberField(body, "runtime_budget"),
           maxRuns: optionalNumberField(body, "max_runs"),
           expiresAt: optionalNumberField(body, "expires_at"),
-          eventType: stringField(body, "event_type", false)
+          eventType: stringField(body, "event_type", false),
+          taskType: stringField(body, "task_type", false),
+          taskInput: objectField(body, "task_input", false)
         });
         return { status: 201, body: { success: true, job } };
       }
@@ -1039,6 +1202,20 @@ var HackPayApi = class {
       if (request.method === "GET" && path === "/v1/monitor/status") {
         this.requireAdmin(request);
         return this.ok({ success: true, monitor: this.monitor?.getStatus() });
+      }
+      if (request.method === "GET" && path === "/v1/admin/economy") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          economy: this.requireEnterprise().getFinancialOperationsData()
+        });
+      }
+      if (request.method === "GET" && path === "/v1/admin/settlements") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          settlements: this.requireEnterprise().settlements.list()
+        });
       }
       if (request.method === "GET" && path === "/v1/monitor/events") {
         this.requireAdmin(request);
@@ -1405,6 +1582,14 @@ var HackPayApi = class {
     }
     return this.playerApi;
   }
+  requireEnterprise() {
+    if (!this.enterprise)
+      throw new PaymentError(
+        "service_unavailable",
+        "Enterprise runtime unavailable"
+      );
+    return this.enterprise;
+  }
   requirePlayerIdentity(request) {
     const identity = header(request, "x-player-id");
     if (!identity)
@@ -1535,6 +1720,13 @@ function stringArrayField(body, key, required = true) {
   const value = body[key];
   if (value === void 0 && !required) return [];
   return arrayField(body, key);
+}
+function objectField(body, key, required = true) {
+  const value = body[key];
+  if (value === void 0 && !required) return void 0;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new PaymentError("invalid_request", `${key} must be an object`);
+  return value;
 }
 function requestId(request) {
   return header(request, "x-request-id") ?? `req_${Math.random().toString(36).slice(2, 14)}`;
@@ -3642,36 +3834,6 @@ function clonePayment(payment) {
   return { ...payment, anomalies: [...payment.anomalies] };
 }
 
-// src/persistence/migrations.ts
-var CURRENT_STATE_SCHEMA = 1;
-function migrateState(value, fallback, now) {
-  if (!value || typeof value !== "object") {
-    return {
-      schemaVersion: CURRENT_STATE_SCHEMA,
-      savedAt: now,
-      data: fallback
-    };
-  }
-  const candidate = value;
-  if (candidate.schemaVersion === void 0) {
-    return {
-      schemaVersion: CURRENT_STATE_SCHEMA,
-      savedAt: now,
-      data: candidate.data ?? value
-    };
-  }
-  if (candidate.schemaVersion !== CURRENT_STATE_SCHEMA) {
-    throw new Error(
-      `Unsupported HackPay state schema: ${candidate.schemaVersion}`
-    );
-  }
-  return {
-    schemaVersion: CURRENT_STATE_SCHEMA,
-    savedAt: typeof candidate.savedAt === "number" ? candidate.savedAt : now,
-    data: candidate.data ?? fallback
-  };
-}
-
 // src/gameplay/rewards.ts
 var GameplayRewardLedger = class {
   constructor(now = () => Date.now(), store, key = "rewards") {
@@ -3679,29 +3841,87 @@ var GameplayRewardLedger = class {
     this.store = store;
     this.key = key;
     __publicField(this, "rewards", /* @__PURE__ */ new Map());
-    for (const reward of store?.get(key) ?? []) {
+    __publicField(this, "budgets", /* @__PURE__ */ new Map());
+    __publicField(this, "claimKeys", /* @__PURE__ */ new Map());
+    const raw = store?.get(key);
+    const budgetRaw = store?.get(`${key}-budgets`);
+    const saved = Array.isArray(raw) ? { rewards: raw, budgets: [] } : raw?.data;
+    const rewardList = Array.isArray(saved) ? saved : saved?.rewards ?? [];
+    const embeddedBudgets = Array.isArray(saved) ? [] : saved?.budgets ?? [];
+    for (const reward of rewardList) {
       if (reward.rewardId && reward.operationId)
         this.rewards.set(reward.rewardId, { ...reward });
+      if (reward.rewardId && reward.operationId)
+        this.claimKeys.set(this.claimKey(reward), reward.rewardId);
     }
+    for (const budget of embeddedBudgets)
+      if (budget.budgetId && Number.isSafeInteger(budget.allocated))
+        this.budgets.set(budget.budgetId, { ...budget });
+    for (const budget of budgetRaw ?? [])
+      if (budget.budgetId && Number.isSafeInteger(budget.allocated))
+        this.budgets.set(budget.budgetId, { ...budget });
+  }
+  registerBudget(input) {
+    if (!Number.isSafeInteger(input.allocated) || input.allocated <= 0)
+      throw new Error("Reward budget must be positive");
+    const existing = this.budgets.get(input.budgetId);
+    if (existing) return { ...existing };
+    const budget = { ...input, reserved: 0, claimed: 0 };
+    this.budgets.set(input.budgetId, budget);
+    this.persist();
+    return { ...budget };
   }
   claim(input) {
-    const existing = [...this.rewards.values()].find(
-      (reward2) => reward2.operationId === input.operationId && reward2.playerIdentityId === input.playerIdentityId
-    );
+    const rewardType = input.rewardType ?? "one_time";
+    const periodId = input.periodId ?? "lifetime";
+    const claimKey = `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`;
+    const existingId = this.claimKeys.get(claimKey);
+    const existing = existingId ? this.rewards.get(existingId) : void 0;
     if (existing) return { ...existing };
+    const budgetId = input.budgetId ?? input.budget;
+    if (!this.budgets.has(budgetId))
+      this.registerBudget({ budgetId, periodId, allocated: 1e6 });
+    const budget = this.budgets.get(budgetId);
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0 || budget.claimed + input.amount > budget.allocated)
+      throw new Error("Reward budget exceeded");
+    const reward = this.createReward({
+      ...input,
+      rewardType,
+      periodId,
+      budgetId,
+      validationStatus: "validated",
+      bookingReference: `reward:${input.operationId}:${rewardType}:${periodId}`,
+      idempotencyKey: `${input.playerIdentityId}:${input.operationId}:${rewardType}:${periodId}`
+    });
+    budget.claimed += input.amount;
+    this.rewards.set(reward.rewardId, reward);
+    this.claimKeys.set(claimKey, reward.rewardId);
+    this.persist();
+    return { ...reward };
+  }
+  claimValidated(input) {
+    return this.claim({
+      ...input,
+      budget: input.budgetId
+    });
+  }
+  listBudgets() {
+    return [...this.budgets.values()].map((budget) => ({ ...budget }));
+  }
+  list() {
+    return [...this.rewards.values()].map((reward) => ({ ...reward }));
+  }
+  createReward(input) {
     if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
       throw new Error("Reward amount is invalid");
-    const reward = {
+    return {
       ...input,
       rewardId: `reward_${this.rewards.size + 1}`,
       claimedAt: this.now()
     };
-    this.rewards.set(reward.rewardId, reward);
-    this.persist();
-    return { ...reward };
   }
-  list() {
-    return [...this.rewards.values()].map((reward) => ({ ...reward }));
+  claimKey(reward) {
+    return `${reward.playerIdentityId}:${reward.operationId}:${reward.rewardType ?? "one_time"}:${reward.periodId ?? "lifetime"}`;
   }
   persist() {
     this.store?.set(this.key, {
@@ -3709,6 +3929,7 @@ var GameplayRewardLedger = class {
       savedAt: this.now(),
       data: this.list()
     });
+    this.store?.set(`${this.key}-budgets`, this.listBudgets());
   }
 };
 
@@ -3863,6 +4084,9 @@ var VirtualJobManager = class {
       runCount: 0,
       expiresAt: input.expiresAt,
       eventType: input.eventType,
+      taskType: input.taskType,
+      taskInput: input.taskInput ? { ...input.taskInput } : void 0,
+      results: [],
       failures: []
     };
     this.jobs.set(job.jobId, job);
@@ -3916,6 +4140,15 @@ var VirtualJobManager = class {
     job.lastRunAt = at;
     job.failures.push(reason);
     if (job.failures.length > 10) job.failures.shift();
+    this.persist();
+    return cloneJob(job);
+  }
+  addResult(jobId, result) {
+    const job = this.require(jobId);
+    if (job.state !== "running")
+      throw new Error("Only running jobs can receive a result");
+    job.results.push({ ...result, output: { ...result.output } });
+    if (job.results.length > 10) job.results.shift();
     this.persist();
     return cloneJob(job);
   }
@@ -3991,14 +4224,20 @@ function cloneJob(job) {
   return {
     ...job,
     permissions: [...job.permissions],
+    taskInput: job.taskInput ? { ...job.taskInput } : void 0,
+    results: (job.results ?? []).map((result) => ({
+      ...result,
+      output: { ...result.output }
+    })),
     failures: [...job.failures]
   };
 }
 
 // src/player-tools/job-scheduler.ts
 var PlayerJobScheduler = class {
-  constructor(jobs) {
+  constructor(jobs, handlers) {
     this.jobs = jobs;
+    this.handlers = handlers;
   }
   scheduleOnce(input) {
     return this.jobs.create({ ...input, kind: "once" });
@@ -4022,10 +4261,95 @@ var PlayerJobScheduler = class {
   fail(jobId, reason, at) {
     return this.jobs.fail(jobId, reason, at);
   }
+  runDue(runtime, at = Date.now()) {
+    const due = this.jobs.due(at);
+    for (const job of due) {
+      try {
+        if (!this.handlers)
+          throw new Error("No player job handler registry configured");
+        const result = this.handlers.run(job, { runtime, now: at });
+        this.jobs.addResult(job.jobId, result);
+        this.jobs.complete(job.jobId, 1, at);
+      } catch (error) {
+        this.jobs.fail(
+          job.jobId,
+          error instanceof Error ? error.message : "Job handler failed",
+          at
+        );
+      }
+    }
+    return this.jobs.list();
+  }
   state(jobId) {
     return this.jobs.list().find((job) => job.jobId === jobId)?.state;
   }
 };
+
+// src/player-tools/job-handlers.ts
+var PlayerJobHandlerRegistry = class {
+  constructor() {
+    __publicField(this, "handlers", /* @__PURE__ */ new Map());
+  }
+  register(type, handler) {
+    this.handlers.set(type, handler);
+  }
+  registerBuiltIns() {
+    this.register("event_query", (input, context) => ({
+      result: context.runtime.eventQueries.query(input)
+    }));
+    this.register("service_monitor", (_input, context) => ({
+      services: context.runtime.getPublicStatus().services
+    }));
+    this.register("sandbox_analysis", (_input, context) => ({
+      payments: context.runtime.paymentSandbox.list()
+    }));
+    this.register("operation_monitor", (_input, context) => ({
+      operations: context.runtime.operations.refresh()
+    }));
+    this.register("merchant_report", (input, context) => ({
+      report: context.runtime.getMerchantPortal(
+        typeof input.merchantId === "string" ? input.merchantId : void 0
+      )
+    }));
+    this.register("settlement_report", (_input, context) => ({
+      settlements: context.runtime.getFinancialOperationsData().settlements
+    }));
+    this.register("aggregation", (input, context) => ({
+      events: context.runtime.eventQueries.query({ pageSize: 50 }),
+      groupBy: input.groupBy ?? "type"
+    }));
+    this.register("notification", (input) => ({
+      delivered: true,
+      message: typeof input.message === "string" ? input.message.slice(0, 240) : "HackPay notification"
+    }));
+  }
+  run(job, context) {
+    if (!job.taskType || !this.handlers.has(job.taskType))
+      throw new Error(`Unsupported player job task: ${job.taskType ?? "none"}`);
+    const required = requiredPermission(job.taskType);
+    if (required && !job.permissions.includes(required) && !job.permissions.includes("*"))
+      throw new Error(`Job permission denied: ${required}`);
+    const output = this.handlers.get(job.taskType)(
+      job.taskInput ?? {},
+      context
+    );
+    return {
+      resultId: `job_result_${job.jobId}_${job.runCount + 1}`,
+      taskType: job.taskType,
+      completedAt: context.now,
+      output
+    };
+  }
+};
+function requiredPermission(taskType) {
+  if (taskType === "event_query" || taskType === "aggregation" || taskType === "service_monitor")
+    return "events:read";
+  if (taskType === "sandbox_analysis") return "sandbox:read";
+  if (taskType === "operation_monitor") return "operations:read";
+  if (taskType === "merchant_report" || taskType === "settlement_report")
+    return "payments:read";
+  return void 0;
+}
 
 // src/player-tools/developer-api.ts
 var PlayerDeveloperApi = class {
@@ -4173,6 +4497,861 @@ function aggregate(events) {
   return { byType, byService, bySeverity };
 }
 
+// src/economy/billing-periods.ts
+var BillingPeriodService = class {
+  constructor(now = () => Date.now(), store, key = "billing-periods") {
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "periods", /* @__PURE__ */ new Map());
+    for (const period of store?.get(key) ?? [])
+      this.periods.set(period.periodId, { ...period });
+  }
+  ensure(periodId = this.currentPeriodId()) {
+    const existing = this.periods.get(periodId);
+    if (existing) return { ...existing };
+    const period = {
+      periodId,
+      startsAt: this.now(),
+      endsAt: this.now() + 30 * 24 * 60 * 60 * 1e3,
+      status: "open"
+    };
+    this.periods.set(periodId, period);
+    this.persist();
+    return { ...period };
+  }
+  close(periodId) {
+    const period = this.ensure(periodId);
+    period.status = "closed";
+    this.periods.set(periodId, period);
+    this.persist();
+    return { ...period };
+  }
+  get(periodId) {
+    const period = this.periods.get(periodId);
+    return period ? { ...period } : void 0;
+  }
+  list() {
+    return [...this.periods.values()].map((period) => ({ ...period }));
+  }
+  currentPeriodId() {
+    return `period_${Math.floor(this.now() / (30 * 24 * 60 * 60 * 1e3))}`;
+  }
+  ensureCurrent() {
+    return this.ensure(this.currentPeriodId());
+  }
+  persist() {
+    this.store?.set(this.key, this.list());
+  }
+};
+
+// src/economy/chart-of-accounts.ts
+var DEFAULT_CHART_OF_ACCOUNTS = [
+  {
+    accountId: "treasury.operating_cash",
+    name: "Operating Cash",
+    category: "operating_cash",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.merchant_payables",
+    name: "Merchant Payables",
+    category: "merchant_payables",
+    normalBalance: "credit"
+  },
+  {
+    accountId: "treasury.settlement_clearing",
+    name: "Settlement Clearing",
+    category: "settlement_clearing",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.fee_revenue",
+    name: "Fee Revenue",
+    category: "fee_revenue",
+    normalBalance: "credit"
+  },
+  {
+    accountId: "treasury.refund_liabilities",
+    name: "Refund Liabilities",
+    category: "refund_liabilities",
+    normalBalance: "credit"
+  },
+  {
+    accountId: "treasury.operating_expenses",
+    name: "Operating Expenses",
+    category: "operating_expenses",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.security_expenses",
+    name: "Security Expenses",
+    category: "security_expenses",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.infrastructure_expenses",
+    name: "Infrastructure Expenses",
+    category: "infrastructure_expenses",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.payroll_expenses",
+    name: "Payroll Expenses",
+    category: "payroll_expenses",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.risk_reserves",
+    name: "Risk Reserves",
+    category: "risk_reserves",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.gameplay_reward_reserves",
+    name: "Gameplay Reward Reserves",
+    category: "gameplay_reward_reserves",
+    normalBalance: "debit"
+  },
+  {
+    accountId: "treasury.retained_earnings",
+    name: "Retained Earnings",
+    category: "retained_earnings",
+    normalBalance: "credit"
+  }
+];
+
+// src/economy/treasury.ts
+var EnterpriseTreasury = class {
+  constructor(now = () => Date.now(), store, key = "treasury") {
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "accounts", /* @__PURE__ */ new Map());
+    __publicField(this, "entries", /* @__PURE__ */ new Map());
+    __publicField(this, "references", /* @__PURE__ */ new Map());
+    __publicField(this, "reservations", /* @__PURE__ */ new Map());
+    __publicField(this, "maxEntries", 1e3);
+    for (const definition of DEFAULT_CHART_OF_ACCOUNTS) {
+      this.accounts.set(definition.accountId, {
+        ...definition,
+        balance: 0,
+        reserved: 0
+      });
+    }
+    const raw = store?.get(key);
+    if (raw) {
+      try {
+        const snapshot = migrateState(
+          raw,
+          this.exportState(),
+          this.now()
+        ).data;
+        this.restore(snapshot);
+      } catch {
+        store?.remove(key);
+      }
+    }
+  }
+  fund(amount, reference, periodId, description = "Enterprise startup funding") {
+    return this.post({
+      reference,
+      periodId,
+      description,
+      debitAccountId: "treasury.operating_cash",
+      creditAccountId: "treasury.retained_earnings",
+      amount
+    });
+  }
+  post(input) {
+    const existing = this.references.get(input.reference);
+    if (existing) return { ...existing };
+    if (input.debitAccountId === input.creditAccountId)
+      throw new Error("Treasury accounts must differ");
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
+      throw new Error("Treasury amount must be a positive integer");
+    const debit = this.requireAccount(input.debitAccountId);
+    const credit = this.requireAccount(input.creditAccountId);
+    const entry = {
+      entryId: `te_${Random.id(12)}`,
+      reference: input.reference,
+      description: input.description,
+      debitAccountId: debit.accountId,
+      creditAccountId: credit.accountId,
+      amount: input.amount,
+      periodId: input.periodId,
+      sourceEventId: input.sourceEventId,
+      createdAt: this.now()
+    };
+    debit.balance += input.amount;
+    credit.balance -= input.amount;
+    this.entries.set(entry.entryId, entry);
+    this.references.set(entry.reference, entry);
+    while (this.entries.size > this.maxEntries) {
+      const first = this.entries.keys().next().value;
+      const old = this.entries.get(first);
+      if (old) this.references.delete(old.reference);
+      this.entries.delete(first);
+    }
+    this.persist();
+    return { ...entry };
+  }
+  reserve(accountId, amount, reference) {
+    if (this.reservations.has(reference)) return;
+    if (!Number.isSafeInteger(amount) || amount <= 0)
+      throw new Error("Reservation amount must be a positive integer");
+    const account = this.requireAccount(accountId);
+    if (this.available(accountId) < amount)
+      throw new Error("Treasury liquidity is insufficient");
+    account.reserved += amount;
+    this.reservations.set(reference, { accountId, amount });
+    this.persist();
+  }
+  release(reference) {
+    const reservation = this.reservations.get(reference);
+    if (!reservation) return;
+    const account = this.requireAccount(reservation.accountId);
+    account.reserved = Math.max(0, account.reserved - reservation.amount);
+    this.reservations.delete(reference);
+    this.persist();
+  }
+  available(accountId) {
+    const account = this.requireAccount(accountId);
+    return account.balance - account.reserved;
+  }
+  getLiquidity() {
+    const cash = this.accounts.get("treasury.operating_cash");
+    const clearing = this.accounts.get("treasury.settlement_clearing");
+    const payables = this.accounts.get("treasury.merchant_payables");
+    const reserves = this.accounts.get("treasury.risk_reserves");
+    return {
+      availableCash: this.available(cash.accountId),
+      reservedCash: cash.reserved,
+      settlementClearing: clearing.balance,
+      merchantPayables: Math.abs(payables.balance),
+      riskReserves: reserves.balance
+    };
+  }
+  getAccount(accountId) {
+    const account = this.accounts.get(accountId);
+    return account ? { ...account } : void 0;
+  }
+  listAccounts(category) {
+    return [...this.accounts.values()].filter((account) => !category || account.category === category).map((account) => ({ ...account }));
+  }
+  listEntries(periodId) {
+    return [...this.entries.values()].filter((entry) => !periodId || entry.periodId === periodId).map((entry) => ({ ...entry }));
+  }
+  reconcile() {
+    const debitTotal = this.listEntries().reduce(
+      (sum, entry) => sum + entry.amount,
+      0
+    );
+    const creditTotal = debitTotal;
+    return {
+      balanced: debitTotal === creditTotal,
+      debitTotal,
+      creditTotal,
+      entryCount: this.entries.size
+    };
+  }
+  exportState() {
+    return {
+      accounts: this.listAccounts(),
+      entries: this.listEntries(),
+      reservations: [...this.reservations.entries()].map(
+        ([reference, value]) => ({ reference, ...value })
+      )
+    };
+  }
+  restore(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.accounts) || !Array.isArray(snapshot.entries))
+      return;
+    for (const account of snapshot.accounts) {
+      if (this.accounts.has(account.accountId) && Number.isSafeInteger(account.balance) && Number.isSafeInteger(account.reserved)) {
+        this.accounts.set(account.accountId, { ...account });
+      }
+    }
+    this.entries.clear();
+    this.references.clear();
+    for (const entry of snapshot.entries.slice(-this.maxEntries)) {
+      if (entry.reference && Number.isSafeInteger(entry.amount)) {
+        this.entries.set(entry.entryId, { ...entry });
+        this.references.set(entry.reference, { ...entry });
+      }
+    }
+    this.reservations.clear();
+    for (const reservation of snapshot.reservations ?? []) {
+      if (this.accounts.has(reservation.accountId) && Number.isSafeInteger(reservation.amount)) {
+        this.reservations.set(reservation.reference, {
+          accountId: reservation.accountId,
+          amount: reservation.amount
+        });
+      }
+    }
+  }
+  requireAccount(accountId) {
+    const account = this.accounts.get(accountId);
+    if (!account) throw new Error(`Unknown treasury account: ${accountId}`);
+    return account;
+  }
+  persist() {
+    this.store?.set(this.key, {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: this.exportState()
+    });
+  }
+};
+
+// src/economy/budgets.ts
+var BudgetService = class {
+  constructor(now = () => Date.now(), store, key = "budgets") {
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "budgets", /* @__PURE__ */ new Map());
+    __publicField(this, "references", /* @__PURE__ */ new Map());
+    for (const budget of store?.get(key) ?? []) {
+      this.budgets.set(budget.budgetId, clone2(budget));
+      this.references.set(budget.budgetId, new Set(budget.references));
+    }
+  }
+  ensure(input, budgetId) {
+    const existing = this.budgets.get(budgetId);
+    if (existing) return clone2(existing);
+    if (!Number.isSafeInteger(input.allocated) || input.allocated < 0)
+      throw new Error("Budget allocation must be a non-negative integer");
+    const budget = {
+      ...input,
+      budgetId,
+      reserved: 0,
+      spent: 0,
+      status: "approved",
+      references: []
+    };
+    this.budgets.set(budgetId, budget);
+    this.references.set(budgetId, /* @__PURE__ */ new Set());
+    this.persist();
+    return clone2(budget);
+  }
+  create(input) {
+    if (!Number.isSafeInteger(input.allocated) || input.allocated < 0)
+      throw new Error("Budget allocation must be a non-negative integer");
+    const budget = {
+      ...input,
+      budgetId: `budget_${Random.id(10)}`,
+      reserved: 0,
+      spent: 0,
+      status: "draft",
+      references: []
+    };
+    this.budgets.set(budget.budgetId, budget);
+    this.references.set(budget.budgetId, /* @__PURE__ */ new Set());
+    this.persist();
+    return clone2(budget);
+  }
+  approve(budgetId) {
+    const budget = this.require(budgetId);
+    if (budget.status !== "draft")
+      throw new Error("Only draft budgets can be approved");
+    budget.status = "approved";
+    this.persist();
+    return clone2(budget);
+  }
+  reserve(budgetId, amount, reference) {
+    const budget = this.require(budgetId);
+    if (budget.status !== "approved") throw new Error("Budget is not approved");
+    if (!Number.isSafeInteger(amount) || amount <= 0 || this.available(budgetId) < amount)
+      throw new Error("Budget limit exceeded");
+    const references = this.references.get(budgetId);
+    if (!references.has(reference)) {
+      budget.reserved += amount;
+      budget.references.push(reference);
+      references.add(reference);
+    }
+    this.persist();
+    return clone2(budget);
+  }
+  spend(budgetId, amount, reference) {
+    const budget = this.require(budgetId);
+    if (budget.status !== "approved") throw new Error("Budget is not approved");
+    if (!Number.isSafeInteger(amount) || amount <= 0 || this.available(budgetId) < amount)
+      throw new Error("Budget limit exceeded");
+    const references = this.references.get(budgetId);
+    if (!references.has(reference)) {
+      budget.spent += amount;
+      budget.reserved = Math.max(0, budget.reserved - amount);
+      budget.references.push(reference);
+      references.add(reference);
+    }
+    this.persist();
+    return clone2(budget);
+  }
+  available(budgetId) {
+    const budget = this.require(budgetId);
+    return budget.allocated - budget.reserved - budget.spent;
+  }
+  list() {
+    return [...this.budgets.values()].map(clone2);
+  }
+  require(budgetId) {
+    const budget = this.budgets.get(budgetId);
+    if (!budget) throw new Error(`Unknown budget: ${budgetId}`);
+    return budget;
+  }
+  persist() {
+    this.store?.set(this.key, this.list());
+  }
+};
+function clone2(budget) {
+  return { ...budget, references: [...budget.references] };
+}
+
+// src/economy/fee-engine.ts
+var FeeEngine = class {
+  calculate(amount, model, volume = 0) {
+    if (!Number.isSafeInteger(amount) || amount <= 0)
+      throw new Error("Fee basis must be a positive integer");
+    let fee = 0;
+    if (model.kind === "fixed") fee = model.fixed;
+    if (model.kind === "percentage")
+      fee = percentage(amount, model.basisPoints);
+    if (model.kind === "combined")
+      fee = model.fixed + percentage(amount, model.basisPoints);
+    if (model.kind === "monthly") fee = model.monthly;
+    if (model.kind === "volume") {
+      const tier = [...model.tiers].sort((a, b) => b.minimumVolume - a.minimumVolume).find((candidate) => volume >= candidate.minimumVolume);
+      fee = percentage(amount, tier?.basisPoints ?? 0);
+    }
+    if (!Number.isSafeInteger(fee) || fee < 0 || fee > amount)
+      throw new Error("Fee is outside the valid amount range");
+    return { amount, fee, net: amount - fee, model: model.kind, basis: amount };
+  }
+};
+function percentage(amount, basisPoints) {
+  if (!Number.isSafeInteger(basisPoints) || basisPoints < 0 || basisPoints > 1e4)
+    throw new Error("Basis points must be between 0 and 10000");
+  return Math.floor(amount * basisPoints / 1e4);
+}
+
+// src/economy/merchant-economy.ts
+var MerchantEconomyService = class {
+  constructor(store, key = "merchant-contracts") {
+    this.store = store;
+    this.key = key;
+    __publicField(this, "contracts", /* @__PURE__ */ new Map());
+    __publicField(this, "fees", new FeeEngine());
+    for (const contract of store?.get(key) ?? []) {
+      if (contract?.merchantId)
+        this.contracts.set(contract.merchantId, {
+          ...contract,
+          feeModel: cloneFee(contract.feeModel)
+        });
+    }
+  }
+  register(merchant, periodId, feeModel = { kind: "combined", fixed: 2, basisPoints: 150 }) {
+    const existing = this.contracts.get(merchant.merchantId);
+    if (existing) return { ...existing, feeModel: cloneFee(existing.feeModel) };
+    const contract = {
+      merchantId: merchant.merchantId,
+      status: "active",
+      category: "general-commerce",
+      feeModel: cloneFee(feeModel),
+      riskClass: "medium",
+      contractVersion: 1,
+      billingPeriodId: periodId,
+      monthlyServiceFee: 0
+    };
+    this.contracts.set(merchant.merchantId, contract);
+    this.persist();
+    return { ...contract, feeModel: cloneFee(contract.feeModel) };
+  }
+  update(merchantId, patch) {
+    const contract = this.require(merchantId);
+    Object.assign(contract, patch, {
+      contractVersion: contract.contractVersion + 1
+    });
+    this.persist();
+    return { ...contract, feeModel: cloneFee(contract.feeModel) };
+  }
+  get(merchantId) {
+    const contract = this.contracts.get(merchantId);
+    return contract ? { ...contract, feeModel: cloneFee(contract.feeModel) } : void 0;
+  }
+  list() {
+    return [...this.contracts.values()].map((contract) => ({
+      ...contract,
+      feeModel: cloneFee(contract.feeModel)
+    }));
+  }
+  report(merchant, payments, periodId) {
+    const contract = this.contracts.get(merchant.merchantId) ?? this.register(merchant, periodId);
+    const merchantPayments = payments.filter(
+      (payment) => payment.merchantId === merchant.merchantId
+    );
+    const gross = merchantPayments.filter(
+      (payment) => payment.status === "paid" || payment.status === "refunded"
+    ).reduce((sum, payment) => sum + payment.amount, 0);
+    const refunded = merchantPayments.filter((payment) => payment.status === "refunded").reduce((sum, payment) => sum + payment.amount, 0);
+    const fee = merchantPayments.filter((payment) => payment.status === "paid").reduce(
+      (sum, payment) => sum + this.fees.calculate(payment.amount, contract.feeModel, gross).fee,
+      0
+    );
+    return {
+      merchantId: merchant.merchantId,
+      periodId,
+      gross,
+      refunded,
+      fee,
+      net: gross - refunded - fee,
+      transactionCount: merchantPayments.length,
+      contractVersion: contract.contractVersion
+    };
+  }
+  require(merchantId) {
+    const contract = this.contracts.get(merchantId);
+    if (!contract) throw new Error(`Unknown merchant contract: ${merchantId}`);
+    return contract;
+  }
+  persist() {
+    this.store?.set(this.key, this.list());
+  }
+};
+function cloneFee(fee) {
+  return fee.kind === "volume" ? { ...fee, tiers: fee.tiers.map((tier) => ({ ...tier })) } : { ...fee };
+}
+
+// src/economy/settlement.ts
+var SettlementEngine = class {
+  constructor(treasury, merchants, now = () => Date.now(), store, key = "settlement-batches") {
+    this.treasury = treasury;
+    this.merchants = merchants;
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "batches", /* @__PURE__ */ new Map());
+    const raw = store?.get(key);
+    if (raw) {
+      const state = migrateState(
+        raw,
+        { batches: [] },
+        this.now()
+      ).data;
+      for (const batch of state.batches)
+        this.batches.set(batch.batchId, clone3(batch));
+    }
+  }
+  createBatch(merchantId, periodId, payments) {
+    const existing = [...this.batches.values()].find(
+      (batch2) => batch2.merchantId === merchantId && batch2.periodId === periodId
+    );
+    if (existing) return clone3(existing);
+    const candidates = payments.filter(
+      (payment) => payment.merchantId === merchantId && payment.status === "paid"
+    );
+    const report = this.merchants.report(
+      {
+        merchantId,
+        name: "",
+        settlementAccountId: "",
+        apiKey: "",
+        createdAt: 0
+      },
+      candidates,
+      periodId
+    );
+    const batch = {
+      batchId: `batch_${Random.id(10)}`,
+      periodId,
+      merchantId,
+      paymentIds: candidates.map((payment) => payment.paymentId),
+      gross: report.gross,
+      fees: report.fee,
+      net: report.net,
+      status: "open",
+      attempts: 0,
+      createdAt: this.now()
+    };
+    this.batches.set(batch.batchId, batch);
+    this.persist();
+    return clone3(batch);
+  }
+  process(batchId) {
+    const batch = this.require(batchId);
+    if (batch.status === "settled") return clone3(batch);
+    batch.status = "processing";
+    batch.attempts += 1;
+    try {
+      this.treasury.post({
+        reference: `settlement:${batch.batchId}`,
+        description: `Settlement clearing for ${batch.merchantId}`,
+        debitAccountId: "treasury.settlement_clearing",
+        creditAccountId: "treasury.merchant_payables",
+        amount: batch.gross,
+        periodId: batch.periodId
+      });
+      if (batch.fees > 0)
+        this.treasury.post({
+          reference: `fees:${batch.batchId}`,
+          description: `HackPay fees for ${batch.merchantId}`,
+          debitAccountId: "treasury.merchant_payables",
+          creditAccountId: "treasury.fee_revenue",
+          amount: batch.fees,
+          periodId: batch.periodId
+        });
+      batch.status = "settled";
+      batch.settledAt = this.now();
+      batch.failureReason = void 0;
+    } catch (error) {
+      batch.status = "failed";
+      batch.failureReason = error instanceof Error ? error.message : "Settlement failed";
+    }
+    this.persist();
+    return clone3(batch);
+  }
+  reconcile(payments) {
+    return [...this.batches.values()].map((batch) => {
+      const actual = batch.paymentIds.map((id) => payments.find((payment) => payment.paymentId === id)).filter(Boolean);
+      const valid = actual.every(
+        (payment) => payment.status === "paid" || payment.status === "refunded"
+      );
+      return {
+        batchId: batch.batchId,
+        balanced: valid && batch.status === "settled",
+        reason: valid ? void 0 : "payment status changed after batch creation"
+      };
+    });
+  }
+  list() {
+    return [...this.batches.values()].map(clone3);
+  }
+  require(batchId) {
+    const batch = this.batches.get(batchId);
+    if (!batch) throw new Error(`Unknown settlement batch: ${batchId}`);
+    return batch;
+  }
+  persist() {
+    this.store?.set(this.key, {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: { batches: this.list() }
+    });
+  }
+};
+function clone3(batch) {
+  return { ...batch, paymentIds: [...batch.paymentIds] };
+}
+
+// src/economy/liquidity.ts
+var LiquidityService = class {
+  constructor(treasury) {
+    this.treasury = treasury;
+  }
+  forecast(input) {
+    if (![input.expectedRevenue, input.expectedExpenses].every(
+      Number.isSafeInteger
+    ) || input.expectedRevenue < 0 || input.expectedExpenses < 0)
+      throw new Error(
+        "Liquidity forecast values must be non-negative integers"
+      );
+    const liquidity = this.treasury.getLiquidity();
+    const projectedBalance = liquidity.availableCash + input.expectedRevenue - liquidity.merchantPayables - input.expectedExpenses - liquidity.riskReserves;
+    return {
+      availableCash: liquidity.availableCash,
+      reservedCash: liquidity.reservedCash,
+      openPayables: liquidity.merchantPayables,
+      expectedRevenue: input.expectedRevenue,
+      expectedExpenses: input.expectedExpenses,
+      securityReserve: liquidity.riskReserves,
+      projectedBalance,
+      constrained: projectedBalance < 0
+    };
+  }
+};
+
+// src/economy/economic-events.ts
+var EconomicImpactService = class {
+  constructor(treasury, now = () => Date.now(), store, key = "economic-events") {
+    this.treasury = treasury;
+    this.now = now;
+    this.store = store;
+    this.key = key;
+    __publicField(this, "events", /* @__PURE__ */ new Map());
+    const raw = store?.get(key);
+    if (raw) {
+      const state = migrateState(
+        raw,
+        { events: [] },
+        this.now()
+      ).data;
+      for (const event of state.events)
+        this.events.set(event.eventId, { ...event });
+    }
+  }
+  record(input) {
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
+      throw new Error("Economic cost must be a positive integer");
+    const reference = `economic:${input.type}:${input.sourceId}:${input.periodId}`;
+    const existing = [...this.events.values()].find(
+      (event2) => event2.reference === reference
+    );
+    if (existing) return { ...existing };
+    this.treasury.post({
+      reference,
+      description: `${input.type} for ${input.sourceId}`,
+      debitAccountId: expenseAccount(input.type),
+      creditAccountId: "treasury.operating_cash",
+      amount: input.amount,
+      periodId: input.periodId,
+      sourceEventId: input.sourceId
+    });
+    const event = {
+      ...input,
+      eventId: `econ_${Random.id(10)}`,
+      reference,
+      createdAt: this.now()
+    };
+    this.events.set(event.eventId, event);
+    this.persist();
+    return { ...event };
+  }
+  list() {
+    return [...this.events.values()].map((event) => ({ ...event }));
+  }
+  persist() {
+    this.store?.set(this.key, {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: { events: this.list() }
+    });
+  }
+};
+function expenseAccount(type) {
+  if (type === "security_cost" || type === "recovery_cost")
+    return "treasury.security_expenses";
+  if (type === "infrastructure_cost") return "treasury.infrastructure_expenses";
+  if (type === "payroll") return "treasury.payroll_expenses";
+  return "treasury.operating_expenses";
+}
+
+// src/economy/bounty-platform.ts
+var BountyPlatform = class {
+  constructor(budgets, rewards, now = () => Date.now()) {
+    this.budgets = budgets;
+    this.rewards = rewards;
+    this.now = now;
+    __publicField(this, "bounties", /* @__PURE__ */ new Map());
+    __publicField(this, "reports", /* @__PURE__ */ new Map());
+  }
+  create(input) {
+    const bounty = {
+      ...input,
+      bountyId: `bounty_${Random.id(10)}`,
+      status: "open",
+      scope: {
+        resourceIds: [...input.scope.resourceIds],
+        allowedEvidence: [...input.scope.allowedEvidence]
+      }
+    };
+    this.bounties.set(bounty.bountyId, bounty);
+    return cloneBounty(bounty);
+  }
+  submit(input) {
+    const bounty = this.require(input.bountyId);
+    if (bounty.status !== "open") throw new Error("Bounty is closed");
+    const duplicate = [...this.reports.values()].find(
+      (report2) => report2.bountyId === input.bountyId && sameEvidence(report2.evidenceIds, input.evidenceIds)
+    );
+    const report = {
+      reportId: `report_${Random.id(10)}`,
+      bountyId: input.bountyId,
+      playerIdentityId: input.playerIdentityId,
+      evidenceIds: [...new Set(input.evidenceIds)],
+      completeness: clamp(input.completeness),
+      quality: clamp(input.quality),
+      status: duplicate ? "duplicate" : "submitted",
+      createdAt: this.now()
+    };
+    this.reports.set(report.reportId, report);
+    return { ...report, evidenceIds: [...report.evidenceIds] };
+  }
+  validate(reportId) {
+    const report = this.requireReport(reportId);
+    const bounty = this.require(report.bountyId);
+    if (report.status !== "submitted")
+      throw new Error("Only submitted reports can be validated");
+    if (report.completeness < 60 || report.quality < 60 || !report.evidenceIds.length) {
+      report.status = "rejected";
+      return cloneReport(report);
+    }
+    this.budgets.reserve(
+      bounty.budgetId,
+      bounty.rewardAmount,
+      `bounty:${report.reportId}`
+    );
+    report.status = "validated";
+    return cloneReport(report);
+  }
+  pay(reportId) {
+    const report = this.requireReport(reportId);
+    const bounty = this.require(report.bountyId);
+    if (report.status !== "validated")
+      throw new Error("Bounty report is not validated");
+    this.budgets.spend(
+      bounty.budgetId,
+      bounty.rewardAmount,
+      `bounty:${report.reportId}`
+    );
+    const reward = this.rewards.claimValidated({
+      rewardType: "bug_bounty",
+      operationId: report.reportId,
+      playerIdentityId: report.playerIdentityId,
+      budgetId: bounty.budgetId,
+      periodId: bounty.periodId,
+      basis: `quality:${report.quality}`,
+      amount: bounty.rewardAmount
+    });
+    report.rewardId = reward.rewardId;
+    report.status = "paid";
+    return cloneReport(report);
+  }
+  listBounties() {
+    return [...this.bounties.values()].map(cloneBounty);
+  }
+  listReports() {
+    return [...this.reports.values()].map(cloneReport);
+  }
+  require(bountyId) {
+    const bounty = this.bounties.get(bountyId);
+    if (!bounty) throw new Error(`Unknown bounty: ${bountyId}`);
+    return bounty;
+  }
+  requireReport(reportId) {
+    const report = this.reports.get(reportId);
+    if (!report) throw new Error(`Unknown bounty report: ${reportId}`);
+    return report;
+  }
+};
+function clamp(value) {
+  return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.floor(value))) : 0;
+}
+function sameEvidence(left, right) {
+  return [...left].sort().join("|") === [...right].sort().join("|");
+}
+function cloneBounty(bounty) {
+  return {
+    ...bounty,
+    scope: {
+      resourceIds: [...bounty.scope.resourceIds],
+      allowedEvidence: [...bounty.scope.allowedEvidence]
+    }
+  };
+}
+function cloneReport(report) {
+  return { ...report, evidenceIds: [...report.evidenceIds] };
+}
+
 // src/enterprise/runtime.ts
 var EnterpriseRuntime = class {
   constructor(options) {
@@ -4189,6 +5368,15 @@ var EnterpriseRuntime = class {
     __publicField(this, "capabilities");
     __publicField(this, "eventQueries");
     __publicField(this, "developerApi");
+    __publicField(this, "billingPeriods");
+    __publicField(this, "treasury");
+    __publicField(this, "budgets");
+    __publicField(this, "merchants");
+    __publicField(this, "settlements");
+    __publicField(this, "liquidity");
+    __publicField(this, "economicImpacts");
+    __publicField(this, "bounties");
+    __publicField(this, "jobHandlers");
     __publicField(this, "now");
     __publicField(this, "adminKey");
     __publicField(this, "stateStore");
@@ -4204,9 +5392,54 @@ var EnterpriseRuntime = class {
       options.stateStore ? new OperationStore(options.stateStore, "operations", this.now) : void 0
     );
     this.jobs = new VirtualJobManager(this.now, options.stateStore, "jobs");
-    this.jobScheduler = new PlayerJobScheduler(this.jobs);
+    this.jobHandlers = new PlayerJobHandlerRegistry();
+    this.jobHandlers.registerBuiltIns();
+    this.jobScheduler = new PlayerJobScheduler(this.jobs, this.jobHandlers);
     this.assets = new VirtualAssetRegistry(this.now);
     this.rewards = new GameplayRewardLedger(this.now, options.stateStore);
+    this.billingPeriods = new BillingPeriodService(
+      this.now,
+      options.stateStore
+    );
+    const period = this.billingPeriods.ensureCurrent();
+    this.treasury = new EnterpriseTreasury(this.now, options.stateStore);
+    this.treasury.fund(
+      1e5,
+      "enterprise:phase6:opening-capital",
+      period.periodId
+    );
+    this.budgets = new BudgetService(this.now, options.stateStore);
+    const departmentBudgets = [
+      ["Engineering", 15e3],
+      ["Infrastructure", 2e4],
+      ["Security", 25e3],
+      ["Finance", 12e3],
+      ["Support", 8e3],
+      ["Compliance", 9e3],
+      ["Operations", 14e3],
+      ["Research", 1e4]
+    ];
+    for (const [department, allocated] of departmentBudgets)
+      this.budgets.ensure(
+        { department, periodId: period.periodId, allocated },
+        `budget:${period.periodId}:${department.toLowerCase()}`
+      );
+    this.merchants = new MerchantEconomyService(options.stateStore);
+    for (const merchant of options.payments.getMerchants())
+      this.merchants.register(merchant, period.periodId);
+    this.settlements = new SettlementEngine(
+      this.treasury,
+      this.merchants,
+      this.now,
+      options.stateStore
+    );
+    this.liquidity = new LiquidityService(this.treasury);
+    this.economicImpacts = new EconomicImpactService(
+      this.treasury,
+      this.now,
+      options.stateStore
+    );
+    this.bounties = new BountyPlatform(this.budgets, this.rewards, this.now);
     this.capabilities = new PlayerCapabilityService();
     this.capabilities.register({
       identityId: "player-demo",
@@ -4284,7 +5517,9 @@ var EnterpriseRuntime = class {
         "POST /v1/payments",
         "POST /v1/payments/{id}/confirm",
         "POST /v1/payments/{id}/capture",
-        "POST /v1/payments/{id}/refund"
+        "POST /v1/payments/{id}/refund",
+        "GET /v1/admin/economy",
+        "GET /v1/admin/settlements"
       ],
       authentication: ["x-api-key", "x-checkout-token", "Idempotency-Key"],
       apiVersions: ["v1"],
@@ -4417,7 +5652,13 @@ var EnterpriseRuntime = class {
       mesh: this.options.mesh.getTopology(),
       jobs: this.jobs.list(),
       virtualAssets: this.assets.list(),
-      rewards: this.rewards.list()
+      rewards: this.rewards.list(),
+      economy: this.getFinancialOperationsData(),
+      budgets: this.budgets.list(),
+      bounties: {
+        bounties: this.bounties.listBounties(),
+        reports: this.bounties.listReports()
+      }
     };
   }
   getCheckoutPortal() {
@@ -4459,11 +5700,27 @@ var EnterpriseRuntime = class {
     };
   }
   getFinancialOperationsData() {
+    const payments = this.options.payments.getPayments();
+    const period = this.billingPeriods.ensureCurrent();
     return {
-      payments: this.options.payments.getPayments(),
+      payments,
       checkoutSessions: this.options.payments.getCheckoutSessions(),
       ledger: this.options.backend.getLedgerTransactions(),
-      accounts: ["player-demo", "merchant-demo"].map((accountId) => this.options.backend.getAccount(accountId)).filter(Boolean)
+      accounts: ["player-demo", "merchant-demo"].map((accountId) => this.options.backend.getAccount(accountId)).filter(Boolean),
+      treasury: {
+        accounts: this.treasury.listAccounts(),
+        entries: this.treasury.listEntries(),
+        reconciliation: this.treasury.reconcile()
+      },
+      budgets: this.budgets.list(),
+      merchantContracts: this.merchants.list(),
+      settlements: this.settlements.list(),
+      liquidity: this.liquidity.forecast({
+        expectedRevenue: 0,
+        expectedExpenses: 0
+      }),
+      billingPeriod: period,
+      economicEvents: this.economicImpacts.list()
     };
   }
   getForensicsData() {
@@ -4480,20 +5737,42 @@ var EnterpriseRuntime = class {
       sandboxPayments: this.paymentSandbox.list(),
       jobs: this.jobs.list(),
       virtualAssets: this.assets.list(),
-      rewards: this.rewards.list()
+      rewards: this.rewards.list(),
+      bounties: {
+        bounties: this.bounties.listBounties(),
+        reports: this.bounties.listReports()
+      }
     };
   }
   runDailyOperations() {
     this.syncFromMesh();
     this.maintenance.refresh();
     this.operations.refresh();
-    const dueJobs = this.jobs.due();
+    const beforeJobs = this.jobs.list().filter(
+      (job) => job.state === "scheduled" || job.state === "restored"
+    ).length;
+    this.jobScheduler.runDue(this, this.now());
+    const period = this.billingPeriods.ensureCurrent();
+    for (const alert of this.options.security.soc.listAlerts().filter((candidate) => candidate.status !== "closed")) {
+      const amount = alert.severity === "critical" ? 250 : alert.severity === "high" ? 100 : 25;
+      this.economicImpacts.record({
+        type: "security_cost",
+        sourceId: alert.alertId,
+        amount,
+        periodId: period.periodId,
+        budgetId: `budget:${period.periodId}:security`
+      });
+    }
     this.saveState();
     return {
       tickets: this.syncSecurityTickets(),
       serviceCount: this.registry.listServices().length,
       operations: this.operations.list().length,
-      dueJobs: dueJobs.length
+      dueJobs: beforeJobs,
+      economy: this.liquidity.forecast({
+        expectedRevenue: 0,
+        expectedExpenses: 0
+      })
     };
   }
   createPlayerOperation(input) {
@@ -4803,8 +6082,17 @@ var import_hackhub_content_sdk4 = require("@hotbunny/hackhub-content-sdk");
 
 // src/applications/pages/app.html
 var app_default = `<!doctype html>
-<html><head><meta charset="utf-8"><style>body{margin:0;padding:18px;background:#12182a;color:#eef2ff;font-family:Arial}h2{color:#a7b5ff;margin:0 0 8px}button{padding:9px;background:#5268d8;color:#fff;border:0;border-radius:6px;margin:3px}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:70vh;overflow:auto}</style></head>
-<body><h2>HackPay Operations</h2><p>Shared enterprise control plane</p><button onclick="refresh()">Refresh</button><button onclick="action()">Run safe action</button><pre id="view">Loading\u2026</pre><script>function show(v){document.getElementById('view').textContent=JSON.stringify(v,null,2)}function refresh(){try{show(typeof getAppData==='function'?getAppData():{error:'App export unavailable'})}catch(e){show({error:String(e)})}}function action(){try{show(typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'})}catch(e){show({error:String(e)})}}refresh();</script></body></html>
+<html><head><meta charset="utf-8"><style>
+body{margin:0;padding:18px;background:#101528;color:#eef2ff;font:14px Arial,sans-serif}h2{color:#a7b5ff;margin:0 0 4px}p{color:#9aa8c7}.toolbar{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}button{padding:8px 12px;background:#5268d8;color:#fff;border:0;border-radius:6px;cursor:pointer}button.secondary{background:#283451}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:10px 0}.card{background:#19223b;border:1px solid #2d3b61;border-radius:8px;padding:10px}.label{font-size:11px;text-transform:uppercase;color:#92a3ce}.value{font-size:20px;margin-top:5px}.section{margin-top:12px}.section h3{margin:0 0 6px;color:#cbd5ff}table{width:100%;border-collapse:collapse;background:#0b1020}th,td{text-align:left;padding:7px;border-bottom:1px solid #273351;font-size:12px;vertical-align:top}th{color:#9eaff0}pre{white-space:pre-wrap;background:#090c15;padding:12px;border-radius:8px;max-height:50vh;overflow:auto;display:none}.muted{color:#7788ac}
+</style></head>
+<body><h2>HackPay Enterprise Operations</h2><p>Live data from the registered HackPay service runtime.</p><div class="toolbar"><button onclick="refresh()">Refresh data</button><button onclick="action()">Run safe operation</button><button class="secondary" onclick="toggleRaw()">Show raw JSON</button></div><div id="view">Loading\u2026</div><pre id="raw"></pre>
+<script>
+function value(v){if(v===null||v===undefined)return "\u2014";if(typeof v==='object')return JSON.stringify(v);return String(v)}
+function render(v){let root=document.getElementById('view');root.innerHTML='';if(!v||typeof v!=='object'){root.textContent=value(v);return}let grid=document.createElement('div');grid.className='grid';Object.entries(v).filter(([k,x])=>typeof x!=='object').slice(0,8).forEach(([k,x])=>{let c=document.createElement('div');c.className='card';c.innerHTML='<div class="label">'+k+'</div><div class="value">'+value(x)+'</div>';grid.appendChild(c)});root.appendChild(grid);Object.entries(v).filter(([,x])=>Array.isArray(x)||typeof x==='object').forEach(([k,x])=>{let s=document.createElement('div');s.className='section';let h=document.createElement('h3');h.textContent=k;s.appendChild(h);if(Array.isArray(x)&&x.length&&typeof x[0]==='object'){let t=document.createElement('table');let keys=[...new Set(x.flatMap(o=>Object.keys(o)))].slice(0,7);t.innerHTML='<thead><tr>'+keys.map(a=>'<th>'+a+'</th>').join('')+'</tr></thead><tbody>'+x.slice(0,40).map(o=>'<tr>'+keys.map(a=>'<td>'+value(o[a])+'</td>').join('')+'</tr>').join('')+'</tbody>';s.appendChild(t)}else{let p=document.createElement('pre');p.style.display='block';p.textContent=JSON.stringify(x,null,2);s.appendChild(p)}root.appendChild(s)})}
+function refresh(){try{let v=typeof getAppData==='function'?getAppData():{error:'App export unavailable'};render(v);document.getElementById('raw').textContent=JSON.stringify(v,null,2)}catch(e){render({error:String(e)})}}
+function action(){try{let v=typeof runAppAction==='function'?runAppAction():{status:'no_action_configured'};render(v);document.getElementById('raw').textContent=JSON.stringify(v,null,2)}catch(e){render({error:String(e)})}}
+function toggleRaw(){let p=document.getElementById('raw');p.style.display=p.style.display==='block'?'none':'block'}refresh();
+</script></body></html>
 `;
 
 // src/applications/desktop-apps.ts
@@ -5058,6 +6346,9 @@ function service(serviceId, hostname, ip, zone, isPublic, dependencies, allowedC
     allowedCallers
   };
 }
+function ensureAccount(backend, account) {
+  if (!backend.getAccount(account.accountId)) backend.createAccount(account);
+}
 var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
   constructor() {
     super(...arguments);
@@ -5070,14 +6361,15 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
     __publicField(this, "enterprise");
   }
   OnModPackageLoaded() {
-    const backend = new OfflineBackend();
-    backend.createAccount({
+    const saveStore = new SaveStateStore();
+    const backend = new OfflineBackend(saveStore);
+    ensureAccount(backend, {
       accountId: "player-demo",
       iban: "HP00OFFLINEPLAYER",
       owner: "Demo Player",
       balance: 1e4
     });
-    backend.createAccount({
+    ensureAccount(backend, {
       accountId: "merchant-demo",
       iban: "HP00OFFLINEMERCHANT",
       owner: "Demo Merchant",
@@ -5085,7 +6377,12 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
     });
     const extensions = new ExtensionHost();
     extensions.register(createTransactionLabExtension());
-    const service2 = new PaymentService(backend, () => Date.now(), extensions);
+    const service2 = new PaymentService(
+      backend,
+      () => Date.now(),
+      extensions,
+      saveStore
+    );
     const identities = new IdentityService(() => import_hackhub_content_sdk6.Time.now());
     identities.register({
       identityId: "player-demo",
@@ -5172,7 +6469,7 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
       firewall
     );
     for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
-    const demoMerchant = service2.registerMerchant({
+    const demoMerchant = service2.getMerchants().find((merchant) => merchant.name === "Demo Shop") ?? service2.registerMerchant({
       name: "Demo Shop",
       settlementAccountId: "merchant-demo",
       webhookUrl: "https://shop-demo.test/webhooks/hackpay"
@@ -5191,7 +6488,7 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
       security: this.security,
       serviceDefinitions: SERVICE_DEFINITIONS,
       adminKey: "hackpay-local-admin",
-      stateStore: new SaveStateStore(),
+      stateStore: saveStore,
       now: () => import_hackhub_content_sdk6.Time.now()
     });
     this.enterprise = enterprise;
@@ -5203,7 +6500,8 @@ var HackPayMod = class extends import_hackhub_content_sdk6.Bootstrap {
       scenarios,
       mesh,
       this.security,
-      enterprise.developerApi
+      enterprise.developerApi,
+      enterprise
     );
     import_hackhub_content_sdk6.Http.registerHost("hackpay.test", this.createGateway(api));
     import_hackhub_content_sdk6.Http.registerHost("gateway.hackpay.test", this.createGateway(api));

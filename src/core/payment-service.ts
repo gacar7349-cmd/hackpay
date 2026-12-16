@@ -11,6 +11,22 @@ import type {
   Payment,
   PaymentBackend,
 } from "./types.js";
+import type { StateStore } from "../persistence/state-store.js";
+import {
+  CURRENT_STATE_SCHEMA,
+  migrateState,
+} from "../persistence/migrations.js";
+
+interface PaymentServiceSnapshot {
+  merchants: Merchant[];
+  payments: Payment[];
+  idempotency: Array<{
+    key: string;
+    value: { paymentId: string; fingerprint: string };
+  }>;
+  internalStates: Array<{ paymentId: string; state: PaymentInternalState }>;
+  checkoutSessions: CheckoutSession[];
+}
 
 export class PaymentError extends Error {
   constructor(
@@ -37,7 +53,29 @@ export class PaymentService {
     private readonly backend: PaymentBackend,
     private readonly now: () => number = () => Date.now(),
     private readonly extensions: ExtensionHost = new ExtensionHost(),
-  ) {}
+    private readonly store?: StateStore,
+  ) {
+    const raw = store?.get<unknown>("payment-service");
+    if (raw) {
+      try {
+        this.restore(
+          migrateState<PaymentServiceSnapshot>(
+            raw,
+            {
+              merchants: [],
+              payments: [],
+              idempotency: [],
+              internalStates: [],
+              checkoutSessions: [],
+            },
+            this.now(),
+          ).data,
+        );
+      } catch {
+        store?.remove("payment-service");
+      }
+    }
+  }
 
   registerMerchant(input: {
     name: string;
@@ -70,6 +108,7 @@ export class PaymentService {
       createdAt: this.now(),
     };
     this.merchants.set(merchant.merchantId, merchant);
+    this.persist();
     this.extensions.emit({ name: "merchant.created", merchant });
     return { ...merchant };
   }
@@ -96,6 +135,7 @@ export class PaymentService {
       throw new PaymentError("not_found", "Merchant not found", 404);
     }
     merchant.apiKey = `hp_test_${Random.id(24)}`;
+    this.persist();
     return { ...merchant };
   }
 
@@ -160,6 +200,7 @@ export class PaymentService {
         fingerprint,
       });
     }
+    this.persist();
     this.extensions.emit({
       name: "payment.created",
       payment: { ...payment },
@@ -197,6 +238,7 @@ export class PaymentService {
       expiresAt: createdAt + 15 * 60 * 1000,
     };
     this.checkoutSessions.set(session.sessionId, session);
+    this.persist();
     this.extensions.emit({
       name: "checkout.created",
       payment,
@@ -214,6 +256,7 @@ export class PaymentService {
     if (!session) return undefined;
     if (session.status === "open" && session.expiresAt <= this.now()) {
       session.status = "expired";
+      this.persist();
     }
     return { ...session };
   }
@@ -235,6 +278,7 @@ export class PaymentService {
     this.confirmPayment(session.paymentId, buyerAccountId);
     session.status = "authorized";
     session.authorizedAt = this.now();
+    this.persist();
     return { ...session };
   }
 
@@ -250,6 +294,7 @@ export class PaymentService {
     const payment = this.capturePayment(session.paymentId);
     session.status = "completed";
     session.completedAt = this.now();
+    this.persist();
     return payment;
   }
 
@@ -266,6 +311,7 @@ export class PaymentService {
     payment.buyerAccountId = buyerAccountId;
     payment.status = "authorized";
     payment.updatedAt = this.now();
+    this.persist();
     this.extensions.emit({
       name: "payment.authorized",
       payment: { ...payment },
@@ -326,6 +372,7 @@ export class PaymentService {
       this.transition(payment.paymentId, "AUTHORIZED");
       payment.status = "authorized";
       payment.updatedAt = this.now();
+      this.persist();
       throw error;
     }
     this.transition(payment.paymentId, "SETTLED");
@@ -337,6 +384,7 @@ export class PaymentService {
       session.status = "completed";
       session.completedAt = payment.updatedAt;
     }
+    this.persist();
     this.extensions.emit({
       name: "payment.paid",
       payment: { ...payment },
@@ -370,6 +418,7 @@ export class PaymentService {
     payment.refundTransferId = transfer.transferId;
     payment.status = "refunded";
     payment.updatedAt = this.now();
+    this.persist();
     this.extensions.emit({
       name: "payment.refunded",
       payment: { ...payment },
@@ -391,6 +440,21 @@ export class PaymentService {
     return [...this.checkoutSessions.values()].map((session) => ({
       ...session,
     }));
+  }
+
+  exportState(): PaymentServiceSnapshot {
+    return {
+      merchants: this.getMerchants(),
+      payments: this.getPayments(),
+      idempotency: [...this.idempotency.entries()].map(([key, value]) => ({
+        key,
+        value: { ...value },
+      })),
+      internalStates: [...this.internalStates.entries()].map(
+        ([paymentId, state]) => ({ paymentId, state }),
+      ),
+      checkoutSessions: this.getCheckoutSessions(),
+    };
   }
 
   getInternalState(paymentId: string): PaymentInternalState | undefined {
@@ -442,5 +506,30 @@ export class PaymentService {
       );
     }
     this.internalStates.set(paymentId, to);
+  }
+
+  private restore(snapshot: PaymentServiceSnapshot): void {
+    for (const merchant of snapshot.merchants ?? [])
+      if (merchant.merchantId && merchant.apiKey)
+        this.merchants.set(merchant.merchantId, { ...merchant });
+    for (const payment of snapshot.payments ?? [])
+      if (payment.paymentId && this.merchants.has(payment.merchantId))
+        this.payments.set(payment.paymentId, { ...payment });
+    for (const entry of snapshot.idempotency ?? [])
+      this.idempotency.set(entry.key, { ...entry.value });
+    for (const entry of snapshot.internalStates ?? [])
+      if (this.payments.has(entry.paymentId))
+        this.internalStates.set(entry.paymentId, entry.state);
+    for (const session of snapshot.checkoutSessions ?? [])
+      if (session.sessionId && this.payments.has(session.paymentId))
+        this.checkoutSessions.set(session.sessionId, { ...session });
+  }
+
+  private persist(): void {
+    this.store?.set("payment-service", {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: this.exportState(),
+    });
   }
 }

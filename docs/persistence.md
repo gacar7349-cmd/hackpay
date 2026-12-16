@@ -1,16 +1,5 @@
-# Persistence and recovery
+# Persistenz
 
-`StateStore` is the testable storage boundary. `MemoryStateStore` is used by
-automated tests; `SaveStateStore` uses the official per-save `SaveStorage` API
-inside HackHub. The runtime persists enterprise registry data, tickets,
-maintenance windows, virtual assets, operation snapshots, jobs and gameplay
-reward receipts.
+Der Offline-Payment-Backend speichert Konten, idempotente Transferbelege und das Ledger über den konfigurierten `StateStore`. `PaymentService` speichert Händler, Zahlungen, Idempotenzschlüssel und Checkout-Sessions. Economy, Budgets, Händlerverträge, Settlement-Batches, Perioden, Rewards und Jobs nutzen eigene Schlüssel.
 
-Snapshots carry `schemaVersion` and `savedAt`. Current schema is `1`. Invalid
-or unknown data is rejected and the enterprise snapshot is discarded rather
-than being partially applied. Collections are bounded before saving.
-
-The offline payment backend remains a local test backend. It is not silently
-turned into an authoritative save-backed multiplayer ledger. Payment state
-must be recovered by the creator-owned online adapter with atomic idempotent
-operations.
+Im Spiel verwendet `SaveStateStore` die offizielle per-Save-Schnittstelle `SaveStorage`; lokal verwenden Tests `MemoryStateStore`. Die Speicherung ist JSON-basiert und synchron. Der SDK-Speicher bietet keine Datenbanktransaktion; deshalb verhindern stabile Referenzen doppelte Buchungen und fehlerhafte Snapshots werden verworfen beziehungsweise auf Defaults zurückgeführt.

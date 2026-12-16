@@ -28,6 +28,7 @@ import { SecurityLifecycle } from "./security/security-lifecycle";
 import { SecurityPolicyEngine } from "./security/security-policy";
 import { SecurityOperationsCenter } from "./security/siem";
 import { SaveStateStore } from "./persistence/hackhub-save-store";
+import type { Account } from "./core/types";
 import { signWebhook, verifyWebhook } from "./core/webhooks";
 import { createTransactionLabExtension } from "./extensions/transaction-lab";
 import {
@@ -157,6 +158,10 @@ function service(
   };
 }
 
+function ensureAccount(backend: OfflineBackend, account: Account): void {
+  if (!backend.getAccount(account.accountId)) backend.createAccount(account);
+}
+
 @RegisterModPackage
 export default class HackPayMod extends Bootstrap {
   private readonly paymentServerIp = "10.77.0.10";
@@ -168,14 +173,15 @@ export default class HackPayMod extends Bootstrap {
   private enterprise?: EnterpriseRuntime;
 
   OnModPackageLoaded(): void {
-    const backend = new OfflineBackend();
-    backend.createAccount({
+    const saveStore = new SaveStateStore();
+    const backend = new OfflineBackend(saveStore);
+    ensureAccount(backend, {
       accountId: "player-demo",
       iban: "HP00OFFLINEPLAYER",
       owner: "Demo Player",
       balance: 10000,
     });
-    backend.createAccount({
+    ensureAccount(backend, {
       accountId: "merchant-demo",
       iban: "HP00OFFLINEMERCHANT",
       owner: "Demo Merchant",
@@ -185,7 +191,12 @@ export default class HackPayMod extends Bootstrap {
     const extensions = new ExtensionHost();
     extensions.register(createTransactionLabExtension());
 
-    const service = new PaymentService(backend, () => Date.now(), extensions);
+    const service = new PaymentService(
+      backend,
+      () => Date.now(),
+      extensions,
+      saveStore,
+    );
     const identities = new IdentityService(() => Time.now());
     identities.register({
       identityId: "player-demo",
@@ -283,11 +294,15 @@ export default class HackPayMod extends Bootstrap {
       firewall,
     );
     for (const definition of SERVICE_DEFINITIONS) mesh.register(definition);
-    const demoMerchant = service.registerMerchant({
-      name: "Demo Shop",
-      settlementAccountId: "merchant-demo",
-      webhookUrl: "https://shop-demo.test/webhooks/hackpay",
-    });
+    const demoMerchant =
+      service
+        .getMerchants()
+        .find((merchant) => merchant.name === "Demo Shop") ??
+      service.registerMerchant({
+        name: "Demo Shop",
+        settlementAccountId: "merchant-demo",
+        webhookUrl: "https://shop-demo.test/webhooks/hackpay",
+      });
     identities.register({
       identityId: `merchant.${demoMerchant.merchantId}`,
       kind: "merchant",
@@ -302,7 +317,7 @@ export default class HackPayMod extends Bootstrap {
       security: this.security,
       serviceDefinitions: SERVICE_DEFINITIONS,
       adminKey: "hackpay-local-admin",
-      stateStore: new SaveStateStore(),
+      stateStore: saveStore,
       now: () => Time.now(),
     });
     this.enterprise = enterprise;
@@ -315,6 +330,7 @@ export default class HackPayMod extends Bootstrap {
       mesh,
       this.security,
       enterprise.developerApi,
+      enterprise,
     );
 
     Http.registerHost("hackpay.test", this.createGateway(api));

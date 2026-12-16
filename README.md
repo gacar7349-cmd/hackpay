@@ -290,3 +290,20 @@ and idempotent gameplay reward receipts. Details are in
 [`docs/observability.md`](docs/observability.md),
 [`docs/persistence.md`](docs/persistence.md) and
 [`docs/creator-integration.md`](docs/creator-integration.md).
+
+Phase 6 adds the connected enterprise economy: Treasury and double-entry
+records, departmental budgets, merchant fee contracts, settlement batches,
+liquidity forecasts, bounded security costs, periodic rewards, virtual
+bug-bounties, safe allowlisted job handlers and a structured application
+renderer. See [`docs/enterprise-economy.md`](docs/enterprise-economy.md),
+[`docs/treasury.md`](docs/treasury.md),
+[`docs/budget-management.md`](docs/budget-management.md),
+[`docs/merchant-economy.md`](docs/merchant-economy.md),
+[`docs/settlement.md`](docs/settlement.md),
+[`docs/reward-engine.md`](docs/reward-engine.md),
+[`docs/bounty-platform.md`](docs/bounty-platform.md) and
+[`docs/gameplay-balancing.md`](docs/gameplay-balancing.md).
+
+Run the retained Phase 5 benchmark with `npm run loadtest` and the mixed
+Phase 6 synthetic benchmark with `npm run loadtest:phase6`. Neither benchmark
+proves native multiplayer capacity.

@@ -42,3 +42,77 @@ export class CreatorOnlineBackend implements PaymentBackend {
     return this.transport.transfer(input);
   }
 }
+
+export interface CreatorOnlineFinanceTransport extends OnlinePaymentTransport {
+  authorizePayment(input: {
+    paymentId: string;
+    playerIdentityId: string;
+    requestId: string;
+  }): { paymentId: string; status: "authorized"; version: number };
+  capturePayment(input: { paymentId: string; requestId: string }): {
+    paymentId: string;
+    status: "paid";
+    transferId: string;
+    version: number;
+  };
+  refundPayment(input: { paymentId: string; requestId: string }): {
+    paymentId: string;
+    status: "refunded";
+    transferId: string;
+    version: number;
+  };
+  reserveBudget(input: {
+    budgetId: string;
+    amount: number;
+    requestId: string;
+  }): { reservationId: string; version: number };
+  claimReward(input: {
+    idempotencyKey: string;
+    playerIdentityId: string;
+    operationId: string;
+    amount: number;
+    budgetId: string;
+  }): { rewardId: string; amount: number; version: number };
+}
+
+/**
+ * Extended creator contract. It only forwards server-owned operations; it is
+ * not used by the offline mod and does not make a client authoritative.
+ */
+export class CreatorOnlineFinanceBackend extends CreatorOnlineBackend {
+  constructor(
+    private readonly financeTransport: CreatorOnlineFinanceTransport,
+  ) {
+    super(financeTransport);
+  }
+
+  authorizePayment(
+    input: Parameters<CreatorOnlineFinanceTransport["authorizePayment"]>[0],
+  ) {
+    return this.financeTransport.authorizePayment(input);
+  }
+
+  capturePayment(
+    input: Parameters<CreatorOnlineFinanceTransport["capturePayment"]>[0],
+  ) {
+    return this.financeTransport.capturePayment(input);
+  }
+
+  refundPayment(
+    input: Parameters<CreatorOnlineFinanceTransport["refundPayment"]>[0],
+  ) {
+    return this.financeTransport.refundPayment(input);
+  }
+
+  reserveBudget(
+    input: Parameters<CreatorOnlineFinanceTransport["reserveBudget"]>[0],
+  ) {
+    return this.financeTransport.reserveBudget(input);
+  }
+
+  claimReward(
+    input: Parameters<CreatorOnlineFinanceTransport["claimReward"]>[0],
+  ) {
+    return this.financeTransport.claimReward(input);
+  }
+}

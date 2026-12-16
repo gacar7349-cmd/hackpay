@@ -72,3 +72,11 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+## Phase 6 verification
+
+Phase 6 uses the same official surfaces only: `SaveStorage` through the local
+`StateStore` adapter for per-save snapshots, and `Scheduler` only for the
+bounded daily lifecycle callback. Treasury, budgets, fee contracts, rewards,
+settlement and job handlers are mod-owned data structures. No new native
+financial, multiplayer, IDS, police or Heat API is claimed.

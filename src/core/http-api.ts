@@ -5,6 +5,7 @@ import type { SecurityMonitor } from "./security-monitor.js";
 import type { ApiRequest, ApiResponse } from "./types.js";
 import type { SecurityControlPlane } from "../security/control-plane.js";
 import type { PlayerDeveloperApi } from "../player-tools/developer-api.js";
+import type { EnterpriseRuntime } from "../enterprise/runtime.js";
 import { PlayerCapabilityError } from "../player-tools/permissions.js";
 
 export class HackPayApi {
@@ -16,6 +17,7 @@ export class HackPayApi {
     private readonly mesh?: ServiceMesh,
     private readonly security?: SecurityControlPlane,
     private readonly playerApi?: PlayerDeveloperApi,
+    private readonly enterprise?: EnterpriseRuntime,
   ) {}
 
   async handle(request: ApiRequest): Promise<ApiResponse> {
@@ -109,6 +111,8 @@ export class HackPayApi {
           maxRuns: optionalNumberField(body, "max_runs"),
           expiresAt: optionalNumberField(body, "expires_at"),
           eventType: stringField(body, "event_type", false),
+          taskType: stringField(body, "task_type", false),
+          taskInput: objectField(body, "task_input", false),
         });
         return { status: 201, body: { success: true, job } };
       }
@@ -124,6 +128,22 @@ export class HackPayApi {
       if (request.method === "GET" && path === "/v1/monitor/status") {
         this.requireAdmin(request);
         return this.ok({ success: true, monitor: this.monitor?.getStatus() });
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/economy") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          economy: this.requireEnterprise().getFinancialOperationsData(),
+        });
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/settlements") {
+        this.requireAdmin(request);
+        return this.ok({
+          success: true,
+          settlements: this.requireEnterprise().settlements.list(),
+        });
       }
 
       if (request.method === "GET" && path === "/v1/monitor/events") {
@@ -525,6 +545,15 @@ export class HackPayApi {
     return this.playerApi;
   }
 
+  private requireEnterprise(): EnterpriseRuntime {
+    if (!this.enterprise)
+      throw new PaymentError(
+        "service_unavailable",
+        "Enterprise runtime unavailable",
+      );
+    return this.enterprise;
+  }
+
   private requirePlayerIdentity(request: ApiRequest): string {
     const identity = header(request, "x-player-id");
     if (!identity)
@@ -705,6 +734,18 @@ function stringArrayField(
   const value = body[key];
   if (value === undefined && !required) return [];
   return arrayField(body, key);
+}
+
+function objectField(
+  body: Record<string, unknown>,
+  key: string,
+  required = true,
+): Record<string, unknown> | undefined {
+  const value = body[key];
+  if (value === undefined && !required) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new PaymentError("invalid_request", `${key} must be an object`);
+  return value as Record<string, unknown>;
 }
 
 function requestId(request: ApiRequest): string {

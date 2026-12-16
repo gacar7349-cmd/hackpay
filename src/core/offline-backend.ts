@@ -1,11 +1,41 @@
 import { Random } from "./random.js";
 import { DoubleEntryLedger, type LedgerTransaction } from "./ledger.js";
 import type { Account, PaymentBackend, TransferReceipt } from "./types.js";
+import type { StateStore } from "../persistence/state-store.js";
+import {
+  CURRENT_STATE_SCHEMA,
+  migrateState,
+} from "../persistence/migrations.js";
+
+interface OfflineBackendSnapshot {
+  accounts: Account[];
+  transfers: Array<{ key: string; receipt: TransferReceipt }>;
+  ledger: LedgerTransaction[];
+}
 
 export class OfflineBackend implements PaymentBackend {
   private readonly accounts = new Map<string, Account>();
   private readonly transfers = new Map<string, TransferReceipt>();
   private readonly ledger = new DoubleEntryLedger();
+
+  constructor(
+    private readonly store?: StateStore,
+    private readonly now: () => number = () => Date.now(),
+  ) {
+    const raw = store?.get<unknown>("offline-backend");
+    if (!raw) return;
+    try {
+      this.restore(
+        migrateState<OfflineBackendSnapshot>(
+          raw,
+          { accounts: [], transfers: [], ledger: [] },
+          this.now(),
+        ).data,
+      );
+    } catch {
+      store?.remove("offline-backend");
+    }
+  }
 
   createAccount(account: Account): void {
     if (this.accounts.has(account.accountId)) {
@@ -17,6 +47,7 @@ export class OfflineBackend implements PaymentBackend {
       );
     }
     this.accounts.set(account.accountId, { ...account });
+    this.persist();
   }
 
   getAccount(accountId: string): Account | undefined {
@@ -65,14 +96,60 @@ export class OfflineBackend implements PaymentBackend {
       toAccountId: to.accountId,
       amount,
       description: input.description,
-      createdAt: Date.now(),
+      createdAt: this.now(),
     };
     if (input.idempotencyKey) this.transfers.set(input.idempotencyKey, receipt);
+    this.persist();
     return { ...receipt };
   }
 
   getLedgerTransactions(): LedgerTransaction[] {
     return this.ledger.getTransactions();
+  }
+
+  getAccounts(): Account[] {
+    return [...this.accounts.values()].map((account) => ({ ...account }));
+  }
+
+  exportState(): OfflineBackendSnapshot {
+    return {
+      accounts: this.getAccounts(),
+      transfers: [...this.transfers.entries()].map(([key, receipt]) => ({
+        key,
+        receipt: { ...receipt },
+      })),
+      ledger: this.ledger.exportState(),
+    };
+  }
+
+  private restore(snapshot: OfflineBackendSnapshot): void {
+    for (const account of snapshot.accounts ?? []) {
+      if (
+        account.accountId &&
+        Number.isSafeInteger(account.balance) &&
+        account.balance >= 0
+      ) {
+        this.accounts.set(account.accountId, { ...account });
+      }
+    }
+    for (const transfer of snapshot.transfers ?? []) {
+      if (
+        transfer.key &&
+        transfer.receipt?.transferId &&
+        Number.isSafeInteger(transfer.receipt.amount)
+      ) {
+        this.transfers.set(transfer.key, { ...transfer.receipt });
+      }
+    }
+    this.ledger.restoreState(snapshot.ledger ?? []);
+  }
+
+  private persist(): void {
+    this.store?.set("offline-backend", {
+      schemaVersion: CURRENT_STATE_SCHEMA,
+      savedAt: this.now(),
+      data: this.exportState(),
+    });
   }
 }
 

@@ -73,6 +73,23 @@ export class DoubleEntryLedger {
     );
     return transaction ? cloneTransaction(transaction) : undefined;
   }
+
+  exportState(): LedgerTransaction[] {
+    return this.getTransactions();
+  }
+
+  restoreState(transactions: LedgerTransaction[]): void {
+    this.transactions.length = 0;
+    for (const transaction of transactions.slice(-1000)) {
+      if (
+        transaction.transactionId &&
+        transaction.reference &&
+        transaction.postings?.length >= 2
+      ) {
+        this.transactions.push(cloneTransaction(transaction));
+      }
+    }
+  }
 }
 
 function cloneTransaction(transaction: LedgerTransaction): LedgerTransaction {

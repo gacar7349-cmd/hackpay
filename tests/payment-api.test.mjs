@@ -33,8 +33,17 @@ import {
 import { GameplayRewardLedger } from "../dist-test/gameplay/rewards.js";
 import { VirtualJobManager } from "../dist-test/player-tools/job-manager.js";
 import { PlayerJobScheduler } from "../dist-test/player-tools/job-scheduler.js";
+import { PlayerJobHandlerRegistry } from "../dist-test/player-tools/job-handlers.js";
 import { EventQueryEngine } from "../dist-test/observability/event-query.js";
 import { MemoryStateStore } from "../dist-test/persistence/state-store.js";
+import { EnterpriseTreasury } from "../dist-test/economy/treasury.js";
+import { BudgetService } from "../dist-test/economy/budgets.js";
+import { FeeEngine } from "../dist-test/economy/fee-engine.js";
+import { MerchantEconomyService } from "../dist-test/economy/merchant-economy.js";
+import { SettlementEngine } from "../dist-test/economy/settlement.js";
+import { EconomicImpactService } from "../dist-test/economy/economic-events.js";
+import { BountyPlatform } from "../dist-test/economy/bounty-platform.js";
+import { MockOnlineFinanceTransport } from "../dist-test/online/mock-online-backend.js";
 
 const ENTERPRISE_SERVICES = [
   {
@@ -1363,4 +1372,299 @@ test("enterprise save and reload restores tickets, services, assets and operatio
     "persistent-asset",
   );
   assert.equal(second.operations.list().length, 1);
+});
+
+test("offline financial backend and payment service restore idempotent state", () => {
+  const state = new MemoryStateStore();
+  const firstBackend = new OfflineBackend(state, () => 1700000000000);
+  firstBackend.createAccount({
+    accountId: "buyer",
+    iban: "BUYER",
+    owner: "Buyer",
+    balance: 100,
+  });
+  firstBackend.createAccount({
+    accountId: "merchant",
+    iban: "MERCHANT",
+    owner: "Merchant",
+    balance: 0,
+  });
+  const firstService = new PaymentService(
+    firstBackend,
+    () => 1700000000000,
+    new ExtensionHost(),
+    state,
+  );
+  const merchant = firstService.registerMerchant({
+    name: "Persistent Shop",
+    settlementAccountId: "merchant",
+  });
+  const payment = firstService.createPayment({
+    merchantId: merchant.merchantId,
+    orderId: "persist-1",
+    amount: 25,
+    description: "Persistent",
+  });
+  firstService.confirmPayment(payment.paymentId, "buyer");
+  firstService.capturePayment(payment.paymentId);
+
+  const secondBackend = new OfflineBackend(state, () => 1700000000000);
+  const secondService = new PaymentService(
+    secondBackend,
+    () => 1700000000000,
+    new ExtensionHost(),
+    state,
+  );
+  assert.equal(secondBackend.getAccount("buyer").balance, 75);
+  assert.equal(secondBackend.getAccount("merchant").balance, 25);
+  assert.equal(secondService.getPayment(payment.paymentId).status, "paid");
+  assert.equal(secondService.getMerchants()[0].merchantId, merchant.merchantId);
+  const replay = secondBackend.transfer({
+    fromAccountId: "buyer",
+    toAccountId: "merchant",
+    amount: 25,
+    description: "replay",
+    idempotencyKey: `capture:${payment.paymentId}`,
+  });
+  assert.equal(replay.amount, 25);
+  assert.equal(secondBackend.getAccount("buyer").balance, 75);
+});
+
+test("enterprise treasury keeps integer double-entry records and bounded reservations", () => {
+  const treasury = new EnterpriseTreasury(() => 1700000000000);
+  treasury.fund(1000, "seed", "period-test");
+  treasury.reserve("treasury.operating_cash", 200, "security-reserve");
+  assert.equal(treasury.available("treasury.operating_cash"), 800);
+  const entry = treasury.post({
+    reference: "expense-1",
+    description: "Test infrastructure",
+    debitAccountId: "treasury.infrastructure_expenses",
+    creditAccountId: "treasury.operating_cash",
+    amount: 100,
+    periodId: "period-test",
+  });
+  assert.equal(entry.amount, 100);
+  assert.equal(treasury.reconcile().balanced, true);
+  assert.throws(
+    () => treasury.reserve("treasury.operating_cash", 1000, "too-much"),
+    /insufficient/,
+  );
+});
+
+test("fee models, budgets and periodic rewards are deterministic and idempotent", () => {
+  const fees = new FeeEngine();
+  assert.equal(
+    fees.calculate(1000, { kind: "combined", fixed: 5, basisPoints: 250 }).fee,
+    30,
+  );
+  const budgets = new BudgetService(() => 1700000000000);
+  const budget = budgets.ensure(
+    { department: "Security", periodId: "period-test", allocated: 100 },
+    "budget-security-test",
+  );
+  budgets.reserve(budget.budgetId, 40, "incident-1");
+  budgets.reserve(budget.budgetId, 40, "incident-1");
+  assert.equal(budgets.available(budget.budgetId), 60);
+  const rewards = new GameplayRewardLedger(() => 1700000000000);
+  rewards.registerBudget({
+    budgetId: "gameplay-test",
+    periodId: "period-test",
+    allocated: 100,
+  });
+  rewards.claim({
+    budget: "gameplay-test",
+    budgetId: "gameplay-test",
+    amount: 10,
+    operationId: "op-1",
+    playerIdentityId: "player-demo",
+    rewardType: "periodic",
+    periodId: "period-a",
+    basis: "analysis",
+  });
+  rewards.claim({
+    budget: "gameplay-test",
+    budgetId: "gameplay-test",
+    amount: 10,
+    operationId: "op-1",
+    playerIdentityId: "player-demo",
+    rewardType: "periodic",
+    periodId: "period-b",
+    basis: "analysis",
+  });
+  assert.equal(rewards.list().length, 2);
+  assert.equal(
+    rewards.claim({
+      budget: "gameplay-test",
+      budgetId: "gameplay-test",
+      amount: 10,
+      operationId: "op-1",
+      playerIdentityId: "player-demo",
+      rewardType: "periodic",
+      periodId: "period-a",
+      basis: "analysis",
+    }).rewardId,
+    rewards.list()[0].rewardId,
+  );
+});
+
+test("settlement, economic incident costs and bounty validation are bounded", () => {
+  const now = () => 1700000000000;
+  const state = new MemoryStateStore();
+  const treasury = new EnterpriseTreasury(now, state);
+  treasury.fund(10000, "seed", "period-test");
+  const merchants = new MerchantEconomyService(state);
+  const merchant = {
+    merchantId: "m-test",
+    name: "Test",
+    settlementAccountId: "merchant",
+    apiKey: "key",
+    createdAt: 0,
+  };
+  merchants.register(merchant, "period-test", { kind: "fixed", fixed: 10 });
+  const payment = {
+    paymentId: "pay-test",
+    merchantId: "m-test",
+    orderId: "o",
+    amount: 100,
+    description: "x",
+    status: "paid",
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  const settlement = new SettlementEngine(treasury, merchants, now, state);
+  const batch = settlement.createBatch("m-test", "period-test", [payment]);
+  assert.equal(batch.net, 90);
+  assert.equal(settlement.process(batch.batchId).status, "settled");
+  assert.equal(settlement.process(batch.batchId).attempts, 1);
+  const impacts = new EconomicImpactService(treasury, now);
+  impacts.record({
+    type: "security_cost",
+    sourceId: "alert-1",
+    amount: 25,
+    periodId: "period-test",
+  });
+  impacts.record({
+    type: "security_cost",
+    sourceId: "alert-1",
+    amount: 25,
+    periodId: "period-test",
+  });
+  assert.equal(impacts.list().length, 1);
+  const rewards = new GameplayRewardLedger(now);
+  const bounties = new BountyPlatform(budgetsForTest(), rewards, now);
+  const bounty = bounties.create({
+    title: "Synthetic gateway review",
+    budgetId: "budget-bounty",
+    periodId: "period-test",
+    scope: { resourceIds: ["gateway"], allowedEvidence: ["trace"] },
+    rewardAmount: 20,
+  });
+  const report = bounties.submit({
+    bountyId: bounty.bountyId,
+    playerIdentityId: "player-demo",
+    evidenceIds: ["trace-1"],
+    completeness: 90,
+    quality: 80,
+  });
+  assert.equal(
+    bounties.pay(bounties.validate(report.reportId).reportId).status,
+    "paid",
+  );
+});
+
+function budgetsForTest() {
+  const budgets = new BudgetService(() => 1700000000000);
+  budgets.ensure(
+    { department: "Security", periodId: "period-test", allocated: 100 },
+    "budget-bounty",
+  );
+  return budgets;
+}
+
+test("creator finance mock replays idempotent requests without claiming multiplayer support", () => {
+  const transport = new MockOnlineFinanceTransport();
+  transport.createAccount({
+    accountId: "a",
+    iban: "A",
+    owner: "A",
+    balance: 100,
+  });
+  transport.createAccount({
+    accountId: "b",
+    iban: "B",
+    owner: "B",
+    balance: 0,
+  });
+  const first = transport.transfer({
+    fromAccountId: "a",
+    toAccountId: "b",
+    amount: 10,
+    description: "test",
+    idempotencyKey: "transfer-1",
+  });
+  const second = transport.transfer({
+    fromAccountId: "a",
+    toAccountId: "b",
+    amount: 10,
+    description: "test",
+    idempotencyKey: "transfer-1",
+  });
+  assert.equal(first.transferId, second.transferId);
+  const auth = transport.authorizePayment({
+    paymentId: "pay-1",
+    playerIdentityId: "p",
+    requestId: "auth-1",
+  });
+  assert.deepEqual(
+    transport.authorizePayment({
+      paymentId: "pay-1",
+      playerIdentityId: "p",
+      requestId: "auth-1",
+    }),
+    auth,
+  );
+  assert.equal(transport.getAccount("a").balance, 90);
+});
+
+test("player jobs execute only allowlisted handlers and store results", () => {
+  const jobs = new VirtualJobManager(() => 1700000000000);
+  const handlers = new PlayerJobHandlerRegistry();
+  handlers.registerBuiltIns();
+  const scheduler = new PlayerJobScheduler(jobs, handlers);
+  const job = jobs.create({
+    ownerIdentityId: "player-demo",
+    permissions: ["events:read"],
+    kind: "once",
+    firstRunAt: 1700000000001,
+    runtimeBudget: 2,
+    taskType: "service_monitor",
+  });
+  scheduler.runDue(
+    {
+      getPublicStatus: () => ({
+        services: [{ serviceId: "gateway", status: "online" }],
+      }),
+    },
+    1700000000001,
+  );
+  const stored = jobs.list().find((candidate) => candidate.jobId === job.jobId);
+  assert.equal(stored.state, "completed");
+  assert.equal(stored.results.length, 1);
+  const unsupported = jobs.create({
+    ownerIdentityId: "player-demo",
+    permissions: [],
+    kind: "once",
+    firstRunAt: 1700000000002,
+    runtimeBudget: 2,
+    taskType: "execute_code",
+  });
+  scheduler.runDue(
+    { getPublicStatus: () => ({ services: [] }) },
+    1700000000002,
+  );
+  assert.equal(
+    jobs.list().find((candidate) => candidate.jobId === unsupported.jobId)
+      .state,
+    "failed",
+  );
 });
