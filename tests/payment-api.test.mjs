@@ -1243,6 +1243,18 @@ test("persistent operations survive reload with schema-bounded storage", () => {
   assert.deepEqual(restored.observations, ["captured service exchange"]);
 });
 
+test("state storage preserves isolation across get and set boundaries", () => {
+  const store = new MemoryStateStore();
+  const value = { nested: { count: 1 }, items: ["a", "b"] };
+  store.set("isolation", value);
+  value.nested.count = 99;
+  value.items.push("c");
+  const loaded = store.get("isolation");
+  assert.deepEqual(loaded, { nested: { count: 1 }, items: ["a", "b"] });
+  loaded.nested.count = 42;
+  assert.equal(store.get("isolation").nested.count, 1);
+});
+
 test("virtual jobs use bounded lifecycle transitions without executing code", () => {
   let now = 1_700_000_000_000;
   const state = new MemoryStateStore();
@@ -2028,7 +2040,7 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     runtimeBudget: 2,
     taskType: "service_monitor",
   });
-  scheduler.runDue(
+  const summary = scheduler.runDue(
     {
       getPublicStatus: () => ({
         services: [{ serviceId: "gateway", status: "online" }],
@@ -2036,6 +2048,12 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     },
     1700000000001,
   );
+  assert.deepEqual(summary, {
+    processed: 1,
+    completed: 1,
+    failed: 0,
+    jobIds: [job.jobId],
+  });
   const stored = jobs.list().find((candidate) => candidate.jobId === job.jobId);
   assert.equal(stored.state, "completed");
   assert.equal(stored.results.length, 1);
@@ -2047,10 +2065,16 @@ test("player jobs execute only allowlisted handlers and store results", () => {
     runtimeBudget: 2,
     taskType: "execute_code",
   });
-  scheduler.runDue(
+  const failedSummary = scheduler.runDue(
     { getPublicStatus: () => ({ services: [] }) },
     1700000000002,
   );
+  assert.deepEqual(failedSummary, {
+    processed: 1,
+    completed: 0,
+    failed: 1,
+    jobIds: [unsupported.jobId],
+  });
   assert.equal(
     jobs.list().find((candidate) => candidate.jobId === unsupported.jobId)
       .state,

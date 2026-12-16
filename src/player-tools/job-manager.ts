@@ -60,6 +60,8 @@ export interface JobManagerState {
 export class VirtualJobManager {
   private readonly jobs = new Map<string, VirtualJob>();
   private readonly maxJobs = 250;
+  private batchDepth = 0;
+  private batchDirty = false;
 
   constructor(
     private readonly now: () => number = () => Date.now(),
@@ -145,6 +147,19 @@ export class VirtualJobManager {
     }
     this.persist();
     return due;
+  }
+
+  batch<T>(work: () => T): T {
+    this.batchDepth += 1;
+    try {
+      return work();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false;
+        this.persistNow();
+      }
+    }
   }
 
   complete(jobId: string, runtimeUnits: number, at = this.now()): VirtualJob {
@@ -245,6 +260,19 @@ export class VirtualJobManager {
     return [...this.jobs.values()].map(cloneJob);
   }
 
+  get(jobId: string): VirtualJob | undefined {
+    const job = this.jobs.get(jobId);
+    return job ? cloneJob(job) : undefined;
+  }
+
+  listByOwner(ownerIdentityId: string): VirtualJob[] {
+    const jobs: VirtualJob[] = [];
+    for (const job of this.jobs.values()) {
+      if (job.ownerIdentityId === ownerIdentityId) jobs.push(cloneJob(job));
+    }
+    return jobs;
+  }
+
   exportState(): JobManagerState {
     return {
       schemaVersion: CURRENT_STATE_SCHEMA,
@@ -268,6 +296,15 @@ export class VirtualJobManager {
   }
 
   private persist(): void {
+    if (!this.store) return;
+    if (this.batchDepth > 0) {
+      this.batchDirty = true;
+      return;
+    }
+    this.persistNow();
+  }
+
+  private persistNow(): void {
     this.store?.set(this.key, this.exportState());
   }
 }

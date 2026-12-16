@@ -15,7 +15,7 @@ export class HackPaySentinel extends HackPayDesktopApp {
   AppName = "HackPay Sentinel";
   Title = "HackPay Sentinel — SIEM & SOC";
   Exports = {
-    getAppData: () => getEnterpriseRuntime().getSentinelData(),
+    getAppData: () => getEnterpriseRuntime().getSentinelData({ compact: true }),
     runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
     getAppProfile: () => ({
       title: "HackPay Sentinel",
@@ -31,7 +31,8 @@ export class HackPayNetworkManager extends HackPayDesktopApp {
   AppName = "HackPay Network Manager";
   Title = "HackPay Network Manager";
   Exports = {
-    getAppData: () => getEnterpriseRuntime().getNetworkManagerData(),
+    getAppData: () =>
+      getEnterpriseRuntime().getNetworkManagerData({ compact: true }),
     getAppProfile: () => ({
       title: "HackPay Network Manager",
       subtitle: "Service topology, zones, dependencies and capacity",
@@ -45,7 +46,8 @@ export class HackPayFinancialOperations extends HackPayDesktopApp {
   AppName = "HackPay Financial Operations";
   Title = "HackPay Financial Operations";
   Exports = {
-    getAppData: () => getEnterpriseRuntime().getFinancialOperationsData(),
+    getAppData: () =>
+      getEnterpriseRuntime().getFinancialOperationsData({ compact: true }),
     getAppProfile: () => ({
       title: "HackPay Financial Operations",
       subtitle: "Ledger, treasury, liquidity, budgets and settlements",
@@ -74,7 +76,8 @@ export class HackPayForensics extends HackPayDesktopApp {
   AppName = "HackPay Forensics";
   Title = "HackPay Forensics";
   Exports = {
-    getAppData: () => getEnterpriseRuntime().getForensicsData(),
+    getAppData: () =>
+      getEnterpriseRuntime().getForensicsData({ compact: true }),
     getAppProfile: () => ({
       title: "HackPay Forensics Workbench",
       subtitle: "Evidence integrity, event timelines and investigation cases",

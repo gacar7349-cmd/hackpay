@@ -27,5 +27,8 @@ export class HackPayAuthenticator extends HackPayPhoneApp {
 export class HackPaySecurityMobile extends HackPayPhoneApp {
   AppName = "HackPay Security Mobile";
   Title = "HackPay Security Mobile";
-  Exports = { getMobileData: () => getEnterpriseRuntime().getSentinelData() };
+  Exports = {
+    getMobileData: () =>
+      getEnterpriseRuntime().getSentinelData({ compact: true }),
+  };
 }

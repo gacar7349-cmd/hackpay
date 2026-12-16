@@ -3,6 +3,13 @@ import { VirtualJobManager } from "./job-manager.js";
 import { PlayerJobHandlerRegistry } from "./job-handlers.js";
 import type { EnterpriseRuntime } from "../enterprise/runtime.js";
 
+export interface JobRunSummary {
+  processed: number;
+  completed: number;
+  failed: number;
+  jobIds: string[];
+}
+
 /** Convenience facade for compatible player programs; it schedules metadata only. */
 export class PlayerJobScheduler {
   constructor(
@@ -50,27 +57,37 @@ export class PlayerJobScheduler {
     return this.jobs.fail(jobId, reason, at);
   }
 
-  runDue(runtime: EnterpriseRuntime, at = Date.now()): VirtualJob[] {
+  runDue(runtime: EnterpriseRuntime, at = Date.now()): JobRunSummary {
     const due = this.jobs.due(at);
-    for (const job of due) {
-      try {
-        if (!this.handlers)
-          throw new Error("No player job handler registry configured");
-        const result = this.handlers.run(job, { runtime, now: at });
-        this.jobs.addResult(job.jobId, result);
-        this.jobs.complete(job.jobId, 1, at);
-      } catch (error) {
-        this.jobs.fail(
-          job.jobId,
-          error instanceof Error ? error.message : "Job handler failed",
-          at,
-        );
+    const summary: JobRunSummary = {
+      processed: due.length,
+      completed: 0,
+      failed: 0,
+      jobIds: due.map((job) => job.jobId),
+    };
+    this.jobs.batch(() => {
+      for (const job of due) {
+        try {
+          if (!this.handlers)
+            throw new Error("No player job handler registry configured");
+          const result = this.handlers.run(job, { runtime, now: at });
+          this.jobs.addResult(job.jobId, result);
+          this.jobs.complete(job.jobId, 1, at);
+          summary.completed += 1;
+        } catch (error) {
+          this.jobs.fail(
+            job.jobId,
+            error instanceof Error ? error.message : "Job handler failed",
+            at,
+          );
+          summary.failed += 1;
+        }
       }
-    }
-    return this.jobs.list();
+    });
+    return summary;
   }
 
   state(jobId: string): VirtualJobState | undefined {
-    return this.jobs.list().find((job) => job.jobId === jobId)?.state;
+    return this.jobs.get(jobId)?.state;
   }
 }

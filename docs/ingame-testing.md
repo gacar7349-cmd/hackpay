@@ -58,3 +58,20 @@ Erwartet werden nachvollziehbare Statuswechsel, keine automatische Belohnung
 durch einen einzelnen Terminalbefehl und keine Änderung des autoritativen
 Spielerledgers. Screenshots oder Erfolgswerte dürfen erst nach tatsächlicher
 Durchführung eingetragen werden.
+
+## Phase 8.5 – Performance und Datenschutz
+
+Lokale Prüfungen:
+
+```text
+npm run audit:phase85
+npm run lifecycle:phase8
+npm run loadtest:phase8
+```
+
+Diese Befehle prüfen lokale Ressourcen, vollständige Snapshot-Rundreisen,
+Scheduler-Verarbeitung und begrenzte Historien. Sie ersetzen keine native
+Ingame-Prüfung. Für HackHub zusätzlich Save erstellen, neu laden und prüfen,
+dass Zahlungen, Settlements, Jobs und Szenarien weder verloren gehen noch
+doppelt verarbeitet werden. Native Netzwerk- und UI-Ergebnisse bleiben bis
+zur tatsächlichen Durchführung `NOT RUN`.

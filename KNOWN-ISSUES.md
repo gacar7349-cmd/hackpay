@@ -15,3 +15,7 @@
   evidence for thousands of simultaneous online players.
 - The application templates are safe structured DOM views, but the SDK's
   actual WebView rendering must still be checked in-game.
+- Phase-8.5 local load tests persist complete synthetic snapshots and measure
+  scheduler work, but they still run in one cooperative Node.js process.
+- A separate legal/privacy process, creator data controller, and authoritative
+  online deletion/export contract are still required before online release.

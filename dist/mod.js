@@ -3087,23 +3087,30 @@ function cloneData2(data) {
 
 // src/persistence/hackhub-save-store.ts
 var import_hackhub_content_sdk2 = require("@hotbunny/hackhub-content-sdk");
+
+// src/persistence/state-store.ts
+function cloneState(value) {
+  if (value === void 0) return value;
+  const nativeClone = globalThis.structuredClone;
+  if (nativeClone) return nativeClone(value);
+  return JSON.parse(JSON.stringify(value));
+}
+
+// src/persistence/hackhub-save-store.ts
 var SaveStateStore = class {
   constructor(namespace = "hackpay.phase5") {
     this.namespace = namespace;
   }
   get(key) {
-    return import_hackhub_content_sdk2.SaveStorage.get(`${this.namespace}.${key}`);
+    return cloneState(import_hackhub_content_sdk2.SaveStorage.get(`${this.namespace}.${key}`));
   }
   set(key, value) {
-    import_hackhub_content_sdk2.SaveStorage.set(`${this.namespace}.${key}`, clone(value));
+    import_hackhub_content_sdk2.SaveStorage.set(`${this.namespace}.${key}`, cloneState(value));
   }
   remove(key) {
     import_hackhub_content_sdk2.SaveStorage.remove(`${this.namespace}.${key}`);
   }
 };
-function clone(value) {
-  return JSON.parse(JSON.stringify(value));
-}
 
 // src/core/webhooks.ts
 async function signWebhook(payload, secret) {
@@ -3547,6 +3554,7 @@ var OperationService = class {
     this.now = now;
     this.store = store;
     __publicField(this, "operations", /* @__PURE__ */ new Map());
+    __publicField(this, "maxOperations", 250);
     for (const operation of store?.load() ?? []) {
       this.operations.set(operation.operationId, cloneOperation(operation));
     }
@@ -3580,6 +3588,7 @@ var OperationService = class {
       effects: []
     };
     this.operations.set(operation.operationId, operation);
+    this.trimHistory();
     this.persist();
     return cloneOperation(operation);
   }
@@ -3781,6 +3790,7 @@ var OperationService = class {
         operation.stateVersion += 1;
       }
     }
+    this.trimHistory();
     this.persist();
     return this.list();
   }
@@ -3804,6 +3814,16 @@ var OperationService = class {
   }
   persist() {
     this.store?.save(this.list());
+  }
+  trimHistory() {
+    if (this.operations.size <= this.maxOperations) return;
+    for (const [operationId, operation] of this.operations) {
+      if (this.operations.size <= this.maxOperations) break;
+      if (["completed", "expired", "archived", "cancelled"].includes(
+        operation.state
+      ))
+        this.operations.delete(operationId);
+    }
   }
 };
 function cloneOperation(operation) {
@@ -4225,6 +4245,8 @@ var VirtualJobManager = class {
     this.key = key;
     __publicField(this, "jobs", /* @__PURE__ */ new Map());
     __publicField(this, "maxJobs", 250);
+    __publicField(this, "batchDepth", 0);
+    __publicField(this, "batchDirty", false);
     const raw = store?.get(key);
     const state = raw ? migrateState(raw, { jobs: [] }, this.now()) : void 0;
     for (const job of state?.data.jobs ?? []) {
@@ -4281,6 +4303,18 @@ var VirtualJobManager = class {
     }
     this.persist();
     return due;
+  }
+  batch(work) {
+    this.batchDepth += 1;
+    try {
+      return work();
+    } finally {
+      this.batchDepth -= 1;
+      if (this.batchDepth === 0 && this.batchDirty) {
+        this.batchDirty = false;
+        this.persistNow();
+      }
+    }
   }
   complete(jobId, runtimeUnits, at = this.now()) {
     const job = this.require(jobId);
@@ -4364,6 +4398,17 @@ var VirtualJobManager = class {
   list() {
     return [...this.jobs.values()].map(cloneJob);
   }
+  get(jobId) {
+    const job = this.jobs.get(jobId);
+    return job ? cloneJob(job) : void 0;
+  }
+  listByOwner(ownerIdentityId) {
+    const jobs = [];
+    for (const job of this.jobs.values()) {
+      if (job.ownerIdentityId === ownerIdentityId) jobs.push(cloneJob(job));
+    }
+    return jobs;
+  }
   exportState() {
     return {
       schemaVersion: CURRENT_STATE_SCHEMA,
@@ -4384,6 +4429,14 @@ var VirtualJobManager = class {
     this.persist();
   }
   persist() {
+    if (!this.store) return;
+    if (this.batchDepth > 0) {
+      this.batchDirty = true;
+      return;
+    }
+    this.persistNow();
+  }
+  persistNow() {
     this.store?.set(this.key, this.exportState());
   }
 };
@@ -4435,25 +4488,35 @@ var PlayerJobScheduler = class {
   }
   runDue(runtime, at = Date.now()) {
     const due = this.jobs.due(at);
-    for (const job of due) {
-      try {
-        if (!this.handlers)
-          throw new Error("No player job handler registry configured");
-        const result = this.handlers.run(job, { runtime, now: at });
-        this.jobs.addResult(job.jobId, result);
-        this.jobs.complete(job.jobId, 1, at);
-      } catch (error) {
-        this.jobs.fail(
-          job.jobId,
-          error instanceof Error ? error.message : "Job handler failed",
-          at
-        );
+    const summary = {
+      processed: due.length,
+      completed: 0,
+      failed: 0,
+      jobIds: due.map((job) => job.jobId)
+    };
+    this.jobs.batch(() => {
+      for (const job of due) {
+        try {
+          if (!this.handlers)
+            throw new Error("No player job handler registry configured");
+          const result = this.handlers.run(job, { runtime, now: at });
+          this.jobs.addResult(job.jobId, result);
+          this.jobs.complete(job.jobId, 1, at);
+          summary.completed += 1;
+        } catch (error) {
+          this.jobs.fail(
+            job.jobId,
+            error instanceof Error ? error.message : "Job handler failed",
+            at
+          );
+          summary.failed += 1;
+        }
       }
-    }
-    return this.jobs.list();
+    });
+    return summary;
   }
   state(jobId) {
-    return this.jobs.list().find((job) => job.jobId === jobId)?.state;
+    return this.jobs.get(jobId)?.state;
   }
 };
 
@@ -4985,13 +5048,13 @@ var BudgetService = class {
     __publicField(this, "budgets", /* @__PURE__ */ new Map());
     __publicField(this, "references", /* @__PURE__ */ new Map());
     for (const budget of store?.get(key) ?? []) {
-      this.budgets.set(budget.budgetId, clone2(budget));
+      this.budgets.set(budget.budgetId, clone(budget));
       this.references.set(budget.budgetId, new Set(budget.references));
     }
   }
   ensure(input, budgetId) {
     const existing = this.budgets.get(budgetId);
-    if (existing) return clone2(existing);
+    if (existing) return clone(existing);
     if (!Number.isSafeInteger(input.allocated) || input.allocated < 0)
       throw new Error("Budget allocation must be a non-negative integer");
     const budget = {
@@ -5005,7 +5068,7 @@ var BudgetService = class {
     this.budgets.set(budgetId, budget);
     this.references.set(budgetId, /* @__PURE__ */ new Set());
     this.persist();
-    return clone2(budget);
+    return clone(budget);
   }
   create(input) {
     if (!Number.isSafeInteger(input.allocated) || input.allocated < 0)
@@ -5021,7 +5084,7 @@ var BudgetService = class {
     this.budgets.set(budget.budgetId, budget);
     this.references.set(budget.budgetId, /* @__PURE__ */ new Set());
     this.persist();
-    return clone2(budget);
+    return clone(budget);
   }
   approve(budgetId) {
     const budget = this.require(budgetId);
@@ -5029,7 +5092,7 @@ var BudgetService = class {
       throw new Error("Only draft budgets can be approved");
     budget.status = "approved";
     this.persist();
-    return clone2(budget);
+    return clone(budget);
   }
   reserve(budgetId, amount, reference) {
     const budget = this.require(budgetId);
@@ -5043,7 +5106,7 @@ var BudgetService = class {
       references.add(reference);
     }
     this.persist();
-    return clone2(budget);
+    return clone(budget);
   }
   spend(budgetId, amount, reference) {
     const budget = this.require(budgetId);
@@ -5058,14 +5121,14 @@ var BudgetService = class {
       references.add(reference);
     }
     this.persist();
-    return clone2(budget);
+    return clone(budget);
   }
   available(budgetId) {
     const budget = this.require(budgetId);
     return budget.allocated - budget.reserved - budget.spent;
   }
   list() {
-    return [...this.budgets.values()].map(clone2);
+    return [...this.budgets.values()].map(clone);
   }
   require(budgetId) {
     const budget = this.budgets.get(budgetId);
@@ -5076,7 +5139,7 @@ var BudgetService = class {
     this.store?.set(this.key, this.list());
   }
 };
-function clone2(budget) {
+function clone(budget) {
   return { ...budget, references: [...budget.references] };
 }
 
@@ -5211,14 +5274,14 @@ var SettlementEngine = class {
         this.now()
       ).data;
       for (const batch of state.batches)
-        this.batches.set(batch.batchId, clone3(batch));
+        this.batches.set(batch.batchId, clone2(batch));
     }
   }
   createBatch(merchantId, periodId, payments) {
     const existing = [...this.batches.values()].find(
       (batch2) => batch2.merchantId === merchantId && batch2.periodId === periodId
     );
-    if (existing) return clone3(existing);
+    if (existing) return clone2(existing);
     const candidates = payments.filter(
       (payment) => payment.merchantId === merchantId && payment.status === "paid"
     );
@@ -5247,13 +5310,13 @@ var SettlementEngine = class {
     };
     this.batches.set(batch.batchId, batch);
     this.persist();
-    return clone3(batch);
+    return clone2(batch);
   }
   process(batchId) {
     const batch = this.require(batchId);
     if (batch.status === "settled") {
       this.finalizePayout(batch);
-      return clone3(batch);
+      return clone2(batch);
     }
     batch.status = "processing";
     batch.attempts += 1;
@@ -5284,7 +5347,7 @@ var SettlementEngine = class {
       batch.failureReason = error instanceof Error ? error.message : "Settlement failed";
     }
     this.persist();
-    return clone3(batch);
+    return clone2(batch);
   }
   finalizePayout(batch) {
     if (batch.net > 0)
@@ -5320,7 +5383,7 @@ var SettlementEngine = class {
     });
   }
   list() {
-    return [...this.batches.values()].map(clone3);
+    return [...this.batches.values()].map(clone2);
   }
   require(batchId) {
     const batch = this.batches.get(batchId);
@@ -5335,7 +5398,7 @@ var SettlementEngine = class {
     });
   }
 };
-function clone3(batch) {
+function clone2(batch) {
   return { ...batch, paymentIds: [...batch.paymentIds] };
 }
 
@@ -5573,7 +5636,7 @@ var IntegrationModeController = class {
     return this.mode;
   }
   getNegotiation() {
-    return this.negotiation ? clone4(this.negotiation) : void 0;
+    return this.negotiation ? clone3(this.negotiation) : void 0;
   }
   useIntegrationTest() {
     this.mode = "INTEGRATION_TEST";
@@ -5596,16 +5659,16 @@ var IntegrationModeController = class {
       )?.supported
     ))
       throw new Error("Creator capability negotiation failed");
-    this.negotiation = clone4(negotiation);
+    this.negotiation = clone3(negotiation);
     this.mode = "CREATOR_AUTHORITATIVE";
-    return clone4(negotiation);
+    return clone3(negotiation);
   }
   disableCreator() {
     this.mode = "OFFLINE_LOCAL";
     this.negotiation = void 0;
   }
 };
-function clone4(value) {
+function clone3(value) {
   return {
     ...value,
     capabilities: value.capabilities.map((entry) => ({ ...entry }))
@@ -5833,7 +5896,7 @@ var ExpertScenarioService = class {
       const state = migrateState(raw, [], this.now());
       for (const instance of state.data.slice(-250)) {
         if (isInstance(instance))
-          this.instances.set(instance.instanceId, clone5(instance));
+          this.instances.set(instance.instanceId, clone4(instance));
       }
     } catch {
       store?.remove(key);
@@ -5865,7 +5928,7 @@ var ExpertScenarioService = class {
     };
     this.instances.set(instance.instanceId, instance);
     this.persist();
-    return clone5(instance);
+    return clone4(instance);
   }
   observe(instanceId, evidenceId) {
     const instance = this.requireActive(instanceId);
@@ -5877,7 +5940,7 @@ var ExpertScenarioService = class {
     if (!instance.observedEvidence.includes(evidenceId))
       instance.observedEvidence.push(evidenceId);
     this.touch(instance);
-    return clone5(instance);
+    return clone4(instance);
   }
   analyze(instanceId, findingId) {
     const instance = this.requireActive(instanceId);
@@ -5893,7 +5956,7 @@ var ExpertScenarioService = class {
     if (!instance.acceptedFindings.includes(findingId))
       instance.acceptedFindings.push(findingId);
     this.touch(instance);
-    return clone5(instance);
+    return clone4(instance);
   }
   complete(instanceId) {
     const instance = this.requireActive(instanceId);
@@ -5905,29 +5968,29 @@ var ExpertScenarioService = class {
     instance.state = "completed";
     instance.consequences = [...definition.economicConsequences];
     this.touch(instance);
-    return clone5(instance);
+    return clone4(instance);
   }
   fail(instanceId, reason) {
     const instance = this.requireActive(instanceId);
     instance.state = "failed";
     instance.lastError = reason.slice(0, 240);
     this.touch(instance);
-    return clone5(instance);
+    return clone4(instance);
   }
   abandon(instanceId) {
     const instance = this.requireActive(instanceId);
     instance.state = "abandoned";
     this.touch(instance);
-    return clone5(instance);
+    return clone4(instance);
   }
   list(playerIdentityId) {
     return [...this.instances.values()].filter(
       (instance) => !playerIdentityId || instance.playerIdentityId === playerIdentityId
-    ).map(clone5);
+    ).map(clone4);
   }
   get(instanceId) {
     const instance = this.instances.get(instanceId);
-    return instance ? clone5(instance) : void 0;
+    return instance ? clone4(instance) : void 0;
   }
   requireActive(instanceId) {
     const instance = this.instances.get(instanceId);
@@ -5949,11 +6012,21 @@ var ExpertScenarioService = class {
     this.persist();
   }
   persist() {
+    this.trimHistory();
     this.store?.set(this.key, {
       schemaVersion: CURRENT_STATE_SCHEMA,
       savedAt: this.now(),
-      data: [...this.instances.values()].slice(-250)
+      data: [...this.instances.values()]
     });
+  }
+  trimHistory() {
+    if (this.instances.size <= 250) return;
+    for (const [instanceId, instance] of this.instances) {
+      if (this.instances.size <= 250) break;
+      if (instance.state !== "active") this.instances.delete(instanceId);
+    }
+    while (this.instances.size > 250)
+      this.instances.delete(this.instances.keys().next().value);
   }
 };
 function isInstance(value) {
@@ -5961,7 +6034,7 @@ function isInstance(value) {
   const instance = value;
   return typeof instance.instanceId === "string" && typeof instance.scenarioId === "string" && typeof instance.playerIdentityId === "string" && typeof instance.operationId === "string" && Array.isArray(instance.observedEvidence) && Array.isArray(instance.acceptedFindings);
 }
-function clone5(instance) {
+function clone4(instance) {
   return {
     ...instance,
     observedEvidence: [...instance.observedEvidence],
@@ -6365,47 +6438,53 @@ var EnterpriseRuntime = class {
       }))
     } : { merchant: null, sessions: [] };
   }
-  getSentinelData() {
+  getSentinelData(options = {}) {
+    const limit = boundedPageSize(options.pageSize);
+    const query = this.eventQueries.query({ pageSize: limit });
     return {
       status: this.options.security.soc.getStatus(),
-      events: this.options.security.soc.listEvents(),
-      alerts: this.options.security.soc.listAlerts(),
-      incidents: this.options.security.incidents.list(),
-      query: this.eventQueries.query({ pageSize: 25 })
+      events: options.compact ? query.events : this.options.security.soc.listEvents(),
+      alerts: options.compact ? this.options.security.soc.listAlerts().slice(-limit) : this.options.security.soc.listAlerts(),
+      incidents: options.compact ? this.options.security.incidents.list().slice(-limit) : this.options.security.incidents.list(),
+      query
     };
   }
-  getNetworkManagerData() {
+  getNetworkManagerData(options = {}) {
+    const limit = boundedPageSize(options.pageSize);
     this.syncFromMesh();
     return {
       services: this.registry.listServices(),
       topology: this.options.mesh.getTopology(),
-      exchanges: this.options.mesh.getExchanges(),
+      exchanges: options.compact ? this.options.mesh.getExchanges().slice(-limit) : this.options.mesh.getExchanges(),
       policies: this.options.security.policies.list(),
       firewall: this.options.security.firewall.getStatus(),
-      serviceHistory: Object.fromEntries(
-        this.registry.listServices().map((service2) => [
-          service2.serviceId,
-          this.registry.getHistory(service2.serviceId)
-        ])
-      )
+      ...options.compact ? {} : {
+        serviceHistory: Object.fromEntries(
+          this.registry.listServices().map((service2) => [
+            service2.serviceId,
+            this.registry.getHistory(service2.serviceId)
+          ])
+        )
+      }
     };
   }
-  getFinancialOperationsData() {
+  getFinancialOperationsData(options = {}) {
+    const limit = boundedPageSize(options.pageSize);
     const payments = this.options.payments.getPayments();
     const period = this.billingPeriods.ensureCurrent();
     return {
-      payments,
-      checkoutSessions: this.options.payments.getCheckoutSessions(),
-      ledger: this.options.backend.getLedgerTransactions(),
+      payments: options.compact ? payments.slice(-limit) : payments,
+      checkoutSessions: options.compact ? this.options.payments.getCheckoutSessions().slice(-limit) : this.options.payments.getCheckoutSessions(),
+      ledger: options.compact ? this.options.backend.getLedgerTransactions().slice(-limit) : this.options.backend.getLedgerTransactions(),
       accounts: ["player-demo", "merchant-demo"].map((accountId) => this.options.backend.getAccount(accountId)).filter(Boolean),
       treasury: {
         accounts: this.treasury.listAccounts(),
-        entries: this.treasury.listEntries(),
+        entries: options.compact ? this.treasury.listEntries().slice(-limit) : this.treasury.listEntries(),
         reconciliation: this.treasury.reconcile()
       },
       budgets: this.budgets.list(),
       merchantContracts: this.merchants.list(),
-      settlements: this.settlements.list(),
+      settlements: options.compact ? this.settlements.list().slice(-limit) : this.settlements.list(),
       liquidity: this.liquidity.forecast({
         expectedRevenue: 0,
         expectedExpenses: 0
@@ -6414,12 +6493,17 @@ var EnterpriseRuntime = class {
       economicEvents: this.economicImpacts.list()
     };
   }
-  getForensicsData() {
+  getForensicsData(options = {}) {
+    const limit = boundedPageSize(options.pageSize);
+    const eventQuery = this.eventQueries.query({
+      source: "security",
+      pageSize: limit
+    });
     return {
       cases: this.options.security.forensics.listCases(),
-      events: this.options.security.soc.listEvents(),
-      incidents: this.options.security.incidents.list(),
-      eventQuery: this.eventQueries.query({ source: "security", pageSize: 25 })
+      events: options.compact ? eventQuery.events : this.options.security.soc.listEvents(),
+      incidents: options.compact ? this.options.security.incidents.list().slice(-limit) : this.options.security.incidents.list(),
+      eventQuery
     };
   }
   getOperationsData() {
@@ -6471,10 +6555,7 @@ var EnterpriseRuntime = class {
     this.syncFromMesh();
     this.maintenance.refresh();
     this.operations.refresh();
-    const beforeJobs = this.jobs.list().filter(
-      (job) => job.state === "scheduled" || job.state === "restored"
-    ).length;
-    this.jobScheduler.runDue(this, this.now());
+    const jobRun = this.jobScheduler.runDue(this, this.now());
     const period = this.billingPeriods.ensureCurrent();
     for (const alert of this.options.security.soc.listAlerts().filter((candidate) => candidate.status !== "closed")) {
       const amount = alert.severity === "critical" ? 250 : alert.severity === "high" ? 100 : 25;
@@ -6491,7 +6572,9 @@ var EnterpriseRuntime = class {
       tickets: this.syncSecurityTickets(),
       serviceCount: this.registry.listServices().length,
       operations: this.operations.list().length,
-      dueJobs: beforeJobs,
+      dueJobs: jobRun.processed,
+      completedJobs: jobRun.completed,
+      failedJobs: jobRun.failed,
       economy: this.liquidity.forecast({
         expectedRevenue: 0,
         expectedExpenses: 0
@@ -6524,7 +6607,7 @@ var EnterpriseRuntime = class {
   }
   getPlayerJobs(identityId) {
     this.capabilities.require(identityId, "operations:read");
-    return this.jobs.list().filter((job) => job.ownerIdentityId === identityId);
+    return this.jobs.listByOwner(identityId);
   }
   saveState() {
     if (!this.stateStore) return;
@@ -6609,6 +6692,9 @@ function clearEnterpriseRuntime() {
 }
 function mask(value) {
   return value.length < 8 ? "\u2022\u2022\u2022\u2022" : `${value.slice(0, 7)}\u2026${value.slice(-4)}`;
+}
+function boundedPageSize(value) {
+  return Math.min(50, Math.max(1, Math.floor(value ?? 25)));
 }
 function summarizeBilling(payments) {
   const captured = payments.filter(
@@ -6808,7 +6894,7 @@ var HackPaySentinel = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Sentinel");
     __publicField(this, "Title", "HackPay Sentinel \u2014 SIEM & SOC");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getSentinelData(),
+      getAppData: () => getEnterpriseRuntime().getSentinelData({ compact: true }),
       runAppAction: () => getEnterpriseRuntime().runDailyOperations(),
       getAppProfile: () => ({
         title: "HackPay Sentinel",
@@ -6828,7 +6914,7 @@ var HackPayNetworkManager = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Network Manager");
     __publicField(this, "Title", "HackPay Network Manager");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getNetworkManagerData(),
+      getAppData: () => getEnterpriseRuntime().getNetworkManagerData({ compact: true }),
       getAppProfile: () => ({
         title: "HackPay Network Manager",
         subtitle: "Service topology, zones, dependencies and capacity",
@@ -6846,7 +6932,7 @@ var HackPayFinancialOperations = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Financial Operations");
     __publicField(this, "Title", "HackPay Financial Operations");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getFinancialOperationsData(),
+      getAppData: () => getEnterpriseRuntime().getFinancialOperationsData({ compact: true }),
       getAppProfile: () => ({
         title: "HackPay Financial Operations",
         subtitle: "Ledger, treasury, liquidity, budgets and settlements",
@@ -6882,7 +6968,7 @@ var HackPayForensics = class extends HackPayDesktopApp {
     __publicField(this, "AppName", "HackPay Forensics");
     __publicField(this, "Title", "HackPay Forensics");
     __publicField(this, "Exports", {
-      getAppData: () => getEnterpriseRuntime().getForensicsData(),
+      getAppData: () => getEnterpriseRuntime().getForensicsData({ compact: true }),
       getAppProfile: () => ({
         title: "HackPay Forensics Workbench",
         subtitle: "Evidence integrity, event timelines and investigation cases",
@@ -6985,7 +7071,9 @@ var HackPaySecurityMobile = class extends HackPayPhoneApp {
     super(...arguments);
     __publicField(this, "AppName", "HackPay Security Mobile");
     __publicField(this, "Title", "HackPay Security Mobile");
-    __publicField(this, "Exports", { getMobileData: () => getEnterpriseRuntime().getSentinelData() });
+    __publicField(this, "Exports", {
+      getMobileData: () => getEnterpriseRuntime().getSentinelData({ compact: true })
+    });
   }
 };
 HackPaySecurityMobile = __decorateClass([

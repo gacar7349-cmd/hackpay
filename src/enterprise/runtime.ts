@@ -47,6 +47,11 @@ export interface EnterpriseRuntimeOptions {
   now?: () => number;
 }
 
+export interface ApplicationDataOptions {
+  compact?: boolean;
+  pageSize?: number;
+}
+
 export class EnterpriseRuntime {
   readonly registry: EnterpriseRegistry;
   readonly tickets: SupportTicketService;
@@ -475,53 +480,77 @@ export class EnterpriseRuntime {
       : { merchant: null, sessions: [] };
   }
 
-  getSentinelData() {
+  getSentinelData(options: ApplicationDataOptions = {}) {
+    const limit = boundedPageSize(options.pageSize);
+    const query = this.eventQueries.query({ pageSize: limit });
     return {
       status: this.options.security.soc.getStatus(),
-      events: this.options.security.soc.listEvents(),
-      alerts: this.options.security.soc.listAlerts(),
-      incidents: this.options.security.incidents.list(),
-      query: this.eventQueries.query({ pageSize: 25 }),
+      events: options.compact
+        ? query.events
+        : this.options.security.soc.listEvents(),
+      alerts: options.compact
+        ? this.options.security.soc.listAlerts().slice(-limit)
+        : this.options.security.soc.listAlerts(),
+      incidents: options.compact
+        ? this.options.security.incidents.list().slice(-limit)
+        : this.options.security.incidents.list(),
+      query,
     };
   }
 
-  getNetworkManagerData() {
+  getNetworkManagerData(options: ApplicationDataOptions = {}) {
+    const limit = boundedPageSize(options.pageSize);
     this.syncFromMesh();
     return {
       services: this.registry.listServices(),
       topology: this.options.mesh.getTopology(),
-      exchanges: this.options.mesh.getExchanges(),
+      exchanges: options.compact
+        ? this.options.mesh.getExchanges().slice(-limit)
+        : this.options.mesh.getExchanges(),
       policies: this.options.security.policies.list(),
       firewall: this.options.security.firewall.getStatus(),
-      serviceHistory: Object.fromEntries(
-        this.registry
-          .listServices()
-          .map((service) => [
-            service.serviceId,
-            this.registry.getHistory(service.serviceId),
-          ]),
-      ),
+      ...(options.compact
+        ? {}
+        : {
+            serviceHistory: Object.fromEntries(
+              this.registry
+                .listServices()
+                .map((service) => [
+                  service.serviceId,
+                  this.registry.getHistory(service.serviceId),
+                ]),
+            ),
+          }),
     };
   }
 
-  getFinancialOperationsData() {
+  getFinancialOperationsData(options: ApplicationDataOptions = {}) {
+    const limit = boundedPageSize(options.pageSize);
     const payments = this.options.payments.getPayments();
     const period = this.billingPeriods.ensureCurrent();
     return {
-      payments,
-      checkoutSessions: this.options.payments.getCheckoutSessions(),
-      ledger: this.options.backend.getLedgerTransactions(),
+      payments: options.compact ? payments.slice(-limit) : payments,
+      checkoutSessions: options.compact
+        ? this.options.payments.getCheckoutSessions().slice(-limit)
+        : this.options.payments.getCheckoutSessions(),
+      ledger: options.compact
+        ? this.options.backend.getLedgerTransactions().slice(-limit)
+        : this.options.backend.getLedgerTransactions(),
       accounts: ["player-demo", "merchant-demo"]
         .map((accountId) => this.options.backend.getAccount(accountId))
         .filter(Boolean),
       treasury: {
         accounts: this.treasury.listAccounts(),
-        entries: this.treasury.listEntries(),
+        entries: options.compact
+          ? this.treasury.listEntries().slice(-limit)
+          : this.treasury.listEntries(),
         reconciliation: this.treasury.reconcile(),
       },
       budgets: this.budgets.list(),
       merchantContracts: this.merchants.list(),
-      settlements: this.settlements.list(),
+      settlements: options.compact
+        ? this.settlements.list().slice(-limit)
+        : this.settlements.list(),
       liquidity: this.liquidity.forecast({
         expectedRevenue: 0,
         expectedExpenses: 0,
@@ -531,12 +560,21 @@ export class EnterpriseRuntime {
     };
   }
 
-  getForensicsData() {
+  getForensicsData(options: ApplicationDataOptions = {}) {
+    const limit = boundedPageSize(options.pageSize);
+    const eventQuery = this.eventQueries.query({
+      source: "security",
+      pageSize: limit,
+    });
     return {
       cases: this.options.security.forensics.listCases(),
-      events: this.options.security.soc.listEvents(),
-      incidents: this.options.security.incidents.list(),
-      eventQuery: this.eventQueries.query({ source: "security", pageSize: 25 }),
+      events: options.compact
+        ? eventQuery.events
+        : this.options.security.soc.listEvents(),
+      incidents: options.compact
+        ? this.options.security.incidents.list().slice(-limit)
+        : this.options.security.incidents.list(),
+      eventQuery,
     };
   }
 
@@ -608,12 +646,7 @@ export class EnterpriseRuntime {
     this.syncFromMesh();
     this.maintenance.refresh();
     this.operations.refresh();
-    const beforeJobs = this.jobs
-      .list()
-      .filter(
-        (job) => job.state === "scheduled" || job.state === "restored",
-      ).length;
-    this.jobScheduler.runDue(this, this.now());
+    const jobRun = this.jobScheduler.runDue(this, this.now());
     const period = this.billingPeriods.ensureCurrent();
     for (const alert of this.options.security.soc
       .listAlerts()
@@ -637,7 +670,9 @@ export class EnterpriseRuntime {
       tickets: this.syncSecurityTickets(),
       serviceCount: this.registry.listServices().length,
       operations: this.operations.list().length,
-      dueJobs: beforeJobs,
+      dueJobs: jobRun.processed,
+      completedJobs: jobRun.completed,
+      failedJobs: jobRun.failed,
       economy: this.liquidity.forecast({
         expectedRevenue: 0,
         expectedExpenses: 0,
@@ -675,7 +710,7 @@ export class EnterpriseRuntime {
 
   getPlayerJobs(identityId: string) {
     this.capabilities.require(identityId, "operations:read");
-    return this.jobs.list().filter((job) => job.ownerIdentityId === identityId);
+    return this.jobs.listByOwner(identityId);
   }
 
   saveState(): void {
@@ -780,6 +815,10 @@ export function clearEnterpriseRuntime(): void {
 
 function mask(value: string): string {
   return value.length < 8 ? "••••" : `${value.slice(0, 7)}…${value.slice(-4)}`;
+}
+
+function boundedPageSize(value?: number): number {
+  return Math.min(50, Math.max(1, Math.floor(value ?? 25)));
 }
 
 function summarizeBilling(payments: Array<{ amount: number; status: string }>) {

@@ -42,6 +42,7 @@ export interface VirtualOperation {
 
 export class OperationService {
   private readonly operations = new Map<string, VirtualOperation>();
+  private readonly maxOperations = 250;
 
   constructor(
     private readonly now: () => number = () => Date.now(),
@@ -93,6 +94,7 @@ export class OperationService {
       effects: [],
     };
     this.operations.set(operation.operationId, operation);
+    this.trimHistory();
     this.persist();
     return cloneOperation(operation);
   }
@@ -335,6 +337,7 @@ export class OperationService {
         operation.stateVersion += 1;
       }
     }
+    this.trimHistory();
     this.persist();
     return this.list();
   }
@@ -366,6 +369,19 @@ export class OperationService {
 
   private persist(): void {
     this.store?.save(this.list());
+  }
+
+  private trimHistory(): void {
+    if (this.operations.size <= this.maxOperations) return;
+    for (const [operationId, operation] of this.operations) {
+      if (this.operations.size <= this.maxOperations) break;
+      if (
+        ["completed", "expired", "archived", "cancelled"].includes(
+          operation.state,
+        )
+      )
+        this.operations.delete(operationId);
+    }
   }
 }
 

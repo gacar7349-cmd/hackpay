@@ -341,3 +341,15 @@ authoritative identity/world-state/event contracts and scheduler ownership.
 The Creator Integration Package is in [`docs/creator/`](docs/creator/).
 The local mod remains `OFFLINE_LOCAL` by default; official creator-side
 multiplayer support is still required for shared authoritative state.
+
+Phase 8.5 focuses on lean runtime behavior, bounded retention, compact
+application projections and privacy preparation. Run the local measurements
+with `npm run audit:phase85`, `npm run lifecycle:phase8` and
+`npm run loadtest:phase8`. The results are synthetic local Node measurements,
+not native HackHub or multiplayer capacity tests. See
+[`docs/resource-audit.md`](docs/resource-audit.md),
+[`docs/storage-architecture.md`](docs/storage-architecture.md),
+[`docs/resource-management.md`](docs/resource-management.md),
+[`docs/data-inventory.md`](docs/data-inventory.md),
+[`docs/data-retention.md`](docs/data-retention.md) and
+[`docs/privacy-by-design.md`](docs/privacy-by-design.md).

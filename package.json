@@ -12,6 +12,7 @@
     "loadtest:phase6": "npm run build:core && node scripts/phase6-load.mjs",
     "loadtest:phase8": "npm run build:core && node scripts/phase8-load.mjs",
     "lifecycle:phase8": "npm run build:core && node scripts/phase8-lifecycle.mjs",
+    "audit:phase85": "npm run build:core && node scripts/phase85-audit.mjs",
     "test": "npm run build:core && node --test tests/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

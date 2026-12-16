@@ -418,11 +418,22 @@ export class ExpertScenarioService {
   }
 
   private persist(): void {
+    this.trimHistory();
     this.store?.set(this.key, {
       schemaVersion: CURRENT_STATE_SCHEMA,
       savedAt: this.now(),
-      data: [...this.instances.values()].slice(-250),
+      data: [...this.instances.values()],
     });
+  }
+
+  private trimHistory(): void {
+    if (this.instances.size <= 250) return;
+    for (const [instanceId, instance] of this.instances) {
+      if (this.instances.size <= 250) break;
+      if (instance.state !== "active") this.instances.delete(instanceId);
+    }
+    while (this.instances.size > 250)
+      this.instances.delete(this.instances.keys().next().value as string);
   }
 }
 
